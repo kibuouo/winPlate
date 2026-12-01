@@ -35,6 +35,31 @@ from pydantic import BaseModel
 
 from .modules.registry import public_modules
 from .database import migrate_schema
+from .mail_content import (
+    decode_mail_entities,
+    clean_mail_text,
+    clean_mail_header_text,
+    classify_mail_action,
+    decode_mail_header,
+    extract_message_text,
+    message_body_parts,
+    parse_imap_message,
+)
+from .github_models import (
+    contribution_level,
+    month_key,
+    previous_month,
+    contribution_window_start,
+    build_github_contribution_summary,
+    map_github_commit_record,
+    map_github_repository,
+    curated_github_repositories,
+)
+from .weather_summary import (
+    build_weather_wind_phrase,
+    build_weather_notice,
+    build_weather_summary,
+)
 from .notification_manager import NotificationManager
 from .notification_taxonomy import (
     weather_alert_color,
@@ -339,142 +364,6 @@ def connect_qq_mail() -> dict:
     return {**mail_settings(), "connected": True}
 
 
-def decode_mail_entities(value: str) -> str:
-    text = str(value or "")
-    # QQ mail content can encode entities twice (for example, &amp;nbsp;).
-    # Decode twice so that summaries never expose markup such as "&nbsp;".
-    for _ in range(2):
-        decoded = unescape(text)
-        if decoded == text:
-            break
-        text = decoded
-    return text
-
-
-def clean_mail_text(value: str, limit: int = 220) -> str:
-    text = re.sub(r"<[^>]+>", " ", decode_mail_entities(value))
-    text = re.sub(r"\s+", " ", text).strip()
-    return text[:limit].rstrip()
-
-
-def clean_mail_header_text(value: str, limit: int = 220) -> str:
-    text = unescape(re.sub(r"\s+", " ", value or "")).strip()
-    return text[:limit].rstrip()
-
-
-def classify_mail_action(subject: str, snippet: str, label_ids: list[str]) -> str:
-    text = f"{subject} {snippet}".lower()
-    if "UNREAD" in label_ids:
-        return "查看"
-    if re.search(r"\b(action required|please reply|respond|confirm|approval|deadline|due)\b", text):
-        return "需处理"
-    if re.search(r"\b(invoice|receipt|statement|security alert|verification)\b", text):
-        return "检查"
-    return "归档参考"
-
-
-def decode_mail_header(value: str | None, default: str = "") -> str:
-    if not value:
-        return default
-    try:
-        return str(make_header(decode_header(str(value))))
-    except (UnicodeDecodeError, ValueError, LookupError):
-        return value
-
-
-def extract_message_text(message: Message, limit: int = 220) -> str:
-    if message.is_multipart():
-        for part in message.walk():
-            content_type = part.get_content_type()
-            disposition = str(part.get("Content-Disposition") or "").lower()
-            if content_type in {"text/plain", "text/html"} and "attachment" not in disposition:
-                text = extract_message_text(part, limit)
-                if text:
-                    return text
-        return ""
-    try:
-        payload = message.get_content()
-    except (KeyError, LookupError, UnicodeDecodeError):
-        payload_bytes = message.get_payload(decode=True) or b""
-        charset = message.get_content_charset() or "utf-8"
-        payload = payload_bytes.decode(charset, "replace")
-    return clean_mail_text(str(payload), limit=limit)
-
-
-def message_body_parts(message: Message) -> tuple[str, str, list[dict]]:
-    text_parts = []
-    html_parts = []
-    attachments = []
-    parts = message.walk() if message.is_multipart() else [message]
-    for part in parts:
-        if part.is_multipart():
-            continue
-        content_type = part.get_content_type()
-        disposition = str(part.get("Content-Disposition") or "").lower()
-        filename = decode_mail_header(part.get_filename() or "")
-        if filename or "attachment" in disposition:
-            payload = part.get_payload(decode=True) or b""
-            attachments.append({
-                "filename": clean_mail_header_text(filename or "attachment", limit=180),
-                "contentType": content_type,
-                "size": len(payload),
-            })
-            continue
-        if content_type not in {"text/plain", "text/html"}:
-            continue
-        try:
-            payload = part.get_content()
-        except (KeyError, LookupError, UnicodeDecodeError):
-            payload_bytes = part.get_payload(decode=True) or b""
-            charset = part.get_content_charset() or "utf-8"
-            payload = payload_bytes.decode(charset, "replace")
-        if content_type == "text/plain":
-            text_parts.append(decode_mail_entities(payload).replace("\xa0", " ").strip())
-        else:
-            html_parts.append(str(payload).strip())
-    return "\n\n".join(part for part in text_parts if part), "\n\n".join(part for part in html_parts if part), attachments
-
-
-def parse_imap_message(uid: str, raw_message: bytes, flags: list[str] | None = None) -> dict:
-    message = message_from_bytes(raw_message, policy=policy.default)
-    label_ids = ["INBOX"]
-    normalized_flags = {flag.upper() for flag in (flags or [])}
-    if "\\SEEN" not in normalized_flags:
-        label_ids.append("UNREAD")
-    subject = clean_mail_text(decode_mail_header(message.get("Subject"), "(无主题)"), limit=160) or "(无主题)"
-    from_value = message.get("From")
-    if hasattr(from_value, "addresses") and from_value.addresses:
-        first_address = from_value.addresses[0]
-        display_name = first_address.display_name
-        address = first_address.addr_spec
-        from_header = f"{display_name} <{address}>".strip() if display_name else address
-    else:
-        from_header = str(from_value or "Unknown sender")
-        display_name, address = email.utils.parseaddr(from_header)
-    sender = clean_mail_header_text(f"{display_name} <{address}>".strip() if display_name else address or from_header, limit=160) or "Unknown sender"
-    summary = extract_message_text(message, limit=220) or "暂无可用摘要"
-    sent_at = 0
-    try:
-        sent_datetime = email.utils.parsedate_to_datetime(message.get("Date"))
-        if sent_datetime:
-            if sent_datetime.tzinfo is None:
-                sent_datetime = sent_datetime.replace(tzinfo=timezone.utc)
-            sent_at = int(sent_datetime.timestamp() * 1000)
-    except (TypeError, ValueError, OverflowError):
-        sent_at = 0
-    return {
-        "uid": uid,
-        "messageId": uid,
-        "threadId": uid,
-        "sender": sender,
-        "subject": subject,
-        "sentAt": sent_at,
-        "snippet": summary,
-        "summary": summary,
-        "action": classify_mail_action(subject, summary, label_ids),
-        "labels": label_ids,
-        "unread": "UNREAD" in label_ids,
-    }
 
 
 def persist_mail_outline(items: list[dict]) -> None:
@@ -1932,79 +1821,6 @@ def build_weather_status(
     }
 
 
-def build_weather_wind_phrase(wind_direction: str, wind_scale: str) -> str:
-    direction = str(wind_direction or "").strip()
-    scale = str(wind_scale or "").strip()
-    if direction and scale:
-        return f"{direction}{scale}级"
-    if direction:
-        return direction
-    if scale:
-        return f"{scale}级风"
-    return ""
-
-
-def build_weather_notice(
-    day_condition: str,
-    night_condition: str,
-    precipitation: float,
-    precipitation_probability: int | None,
-    humidity: int,
-    visibility: int,
-) -> str:
-    combined_condition = f"{day_condition} {night_condition}".strip()
-    wet_keywords = ("雨", "雪", "雷", "冰雹")
-    has_wet_weather = any(keyword in combined_condition for keyword in wet_keywords)
-    if has_wet_weather or precipitation >= 0.2 or (precipitation_probability is not None and precipitation_probability >= 50):
-        return "出门记得带伞"
-    if humidity >= 85:
-        return "空气湿润"
-    if humidity <= 35:
-        return "空气偏干"
-    if visibility >= 15:
-        return "视野比较通透"
-    return ""
-
-
-def build_weather_summary(
-    temperature: int,
-    feels_like: int,
-    day_condition: str,
-    night_condition: str,
-    wind_direction: str,
-    wind_scale: str,
-    precipitation: float,
-    precipitation_probability: int | None,
-    humidity: int,
-    visibility: int,
-) -> str:
-    summary_parts = []
-    if day_condition and night_condition:
-        summary_parts.append(f"今天白天{day_condition}，夜晚{night_condition}")
-    elif day_condition:
-        summary_parts.append(f"今天白天{day_condition}")
-    elif night_condition:
-        summary_parts.append(f"今天夜晚{night_condition}")
-    summary_parts.append(f"现在{temperature}°")
-    if abs(feels_like - temperature) >= 3:
-        trend = "会更闷热一些" if feels_like > temperature else "会更凉一些"
-        summary_parts.append(f"体感{feels_like}°，{trend}")
-    else:
-        summary_parts.append(f"体感{feels_like}°")
-    wind_phrase = build_weather_wind_phrase(wind_direction, wind_scale)
-    if wind_phrase:
-        summary_parts.append(wind_phrase)
-    notice = build_weather_notice(
-        day_condition,
-        night_condition,
-        precipitation,
-        precipitation_probability,
-        humidity,
-        visibility,
-    )
-    if notice:
-        summary_parts.append(notice)
-    return "，".join(summary_parts) + "。"
 
 
 def weather_status(
@@ -2345,31 +2161,6 @@ def qweather_alert_detail(alert_id: str) -> dict:
     raise RuntimeError("天气预警不存在或已失效")
 
 
-def contribution_level(count: int) -> int:
-    if count <= 0:
-        return 0
-    if count == 1:
-        return 1
-    if count <= 3:
-        return 2
-    if count <= 6:
-        return 3
-    return 4
-
-
-def month_key(value: datetime) -> str:
-    return value.strftime("%Y-%m")
-
-
-def previous_month(year: int, month: int) -> tuple[int, int]:
-    return (year - 1, 12) if month == 1 else (year, month - 1)
-
-
-def contribution_window_start(now: datetime) -> datetime:
-    year, month = now.year, now.month
-    for _ in range(11):
-        year, month = previous_month(year, month)
-    return datetime(year, month, 1, tzinfo=timezone.utc)
 
 
 def github_contribution_days(username: str, now: datetime | None = None) -> dict[str, int]:
@@ -2447,54 +2238,6 @@ def github_contribution_days_via_public_page(username: str, now: datetime) -> di
     return contribution_days
 
 
-def build_github_contribution_summary(contribution_days: dict[str, int], now: datetime) -> dict:
-    daily_counts = [0] * 30
-    monthly_counts: dict[str, list[int]] = {}
-    monthly_commits: dict[str, int] = {}
-    year, month = now.year, now.month
-    for _ in range(12):
-        key = f"{year:04d}-{month:02d}"
-        monthly_counts[key] = [0] * monthrange(year, month)[1]
-        monthly_commits[key] = 0
-        year, month = previous_month(year, month)
-
-    for date_text, count in contribution_days.items():
-        try:
-            created_at = datetime.fromisoformat(date_text).replace(tzinfo=timezone.utc)
-        except (TypeError, ValueError):
-            continue
-        days_ago = (now.date() - created_at.date()).days
-        if 0 <= days_ago < 30:
-            daily_counts[29 - days_ago] = count
-        key = month_key(created_at)
-        if key in monthly_counts:
-            monthly_counts[key][created_at.day - 1] = count
-            monthly_commits[key] += count
-
-    streak_days = 0
-    for count in reversed(daily_counts):
-        if count == 0:
-            break
-        streak_days += 1
-
-    contribution_months = [
-        {
-            "key": key,
-            "label": datetime.strptime(key, "%Y-%m").strftime("%B %Y"),
-            "commits": monthly_commits[key],
-            "counts": counts,
-            "levels": [contribution_level(count) for count in counts],
-        }
-        for key, counts in reversed(monthly_counts.items())
-    ]
-    current_month = contribution_months[-1]
-    return {
-        "commitsThisMonth": current_month["commits"],
-        "streakDays": streak_days,
-        "contributions30d": [contribution_level(count) for count in daily_counts],
-        "contributionMonth": now.strftime("%B"),
-        "contributionMonths": contribution_months,
-    }
 
 
 def cached_github_contribution_summary(username: str) -> dict | None:
@@ -2719,32 +2462,6 @@ def github_repository_commits(
             "unavailable": "GitHub 当前不可用，暂时无法读取提交记录。",
         }
         return {**base, "message": messages.get(_reason, messages["unavailable"])}
-def map_github_commit_record(item: object, repository_name: str) -> dict | None:
-    if not isinstance(item, dict):
-        return None
-    commit = item.get("commit")
-    if not isinstance(commit, dict):
-        return None
-    sha = item.get("sha")
-    message = commit.get("message")
-    commit_author = commit.get("author") if isinstance(commit.get("author"), dict) else {}
-    github_author = item.get("author") if isinstance(item.get("author"), dict) else {}
-    committed_at = commit_author.get("date")
-    url = item.get("html_url")
-    if not isinstance(sha, str) or not sha.strip() or not isinstance(message, str):
-        return None
-    title = message.splitlines()[0].strip()
-    if not title:
-        return None
-    author = github_author.get("login") or commit_author.get("name") or "Unknown"
-    return {
-        "sha": sha.strip(),
-        "message": title,
-        "author": str(author),
-        "committedAt": committed_at if isinstance(committed_at, str) else "",
-        "url": url if isinstance(url, str) else "",
-        "repository": repository_name,
-    }
 
 
 def github_commit_records(
@@ -2794,47 +2511,6 @@ def github_commit_records(
     return fetched + remainder
 
 
-def map_github_repository(repository: object) -> dict | None:
-    if not isinstance(repository, dict):
-        return None
-    name = repository.get("name")
-    if not isinstance(name, str) or not name.strip():
-        return None
-    full_name = repository.get("full_name")
-    description = repository.get("description")
-    language = repository.get("language")
-    stars = repository.get("stargazers_count")
-    forks = repository.get("forks_count")
-    url = repository.get("html_url")
-    pushed_at = repository.get("pushed_at")
-    return {
-        "name": name.strip(),
-        "fullName": full_name.strip() if isinstance(full_name, str) and full_name.strip() else name.strip(),
-        "description": description.strip() if isinstance(description, str) else "",
-        "language": language if isinstance(language, str) and language.strip() else "Unknown",
-        "stars": max(0, int(stars)) if isinstance(stars, int) else 0,
-        "forks": max(0, int(forks)) if isinstance(forks, int) else 0,
-        "url": url if isinstance(url, str) else "",
-        "pushedAt": pushed_at if isinstance(pushed_at, str) else "",
-        "isPrivate": bool(repository.get("private")),
-        "isFork": bool(repository.get("fork")),
-    }
-
-
-def curated_github_repositories(repositories: list) -> list[dict]:
-    """Prefer recently pushed non-fork repos the user maintains; fill with forks if needed."""
-    owned: list[dict] = []
-    forks: list[dict] = []
-    for repository in repositories:
-        mapped = map_github_repository(repository)
-        if mapped is None:
-            continue
-        if mapped["isFork"]:
-            forks.append(mapped)
-        else:
-            owned.append(mapped)
-    selected = owned + forks
-    return selected[:12]
 
 
 def build_github_status(username: str) -> dict:

@@ -4,7 +4,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 test("weather settings fields fit the default window content width", () => {
-  const styles = fs.readFileSync(path.join(__dirname, "styles.css"), "utf8");
+  const styles = fs.readFileSync(path.join(__dirname, "styles", "settings.css"), "utf8");
 
   assert.match(
     styles,

@@ -1,5 +1,12 @@
 # Whole maintenance round review
 
+> Follow-up, 2026-09-23: the two packaging vulnerabilities are now fixed and
+> Windows installer generation has passed. The large-file work also gained a
+> GitHub renderer module, eleven feature/shared stylesheets and three backend
+> domain modules. See the [new verification record](2026-09-23-maintenance-followup.md).
+> The ledger below is the historical 2026-09-22 review, not the current status
+> of those findings. Other large files remain incremental follow-up work.
+
 Scope: all ten findings in the initial maintenance review, including the
 subsequent requests to proceed one by one and avoid low-value new tests.
 Reviewed baseline: `deee6f1` plus the current maintenance working tree.

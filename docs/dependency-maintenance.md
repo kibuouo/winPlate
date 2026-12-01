@@ -31,16 +31,19 @@ That record supersedes the historical exception described below.
    when the affected package is not shipped and the runtime audit remains
    clean; re-evaluate the exception on every Dependabot update.
 
-## Current exception
+## Resolved packaging advisories
 
-As of the current maintenance pass, the full npm audit reports two high
-severity advisories in the Electron packaging chain: `@xmldom/xmldom` and
-`js-yaml`. They are indirect development dependencies of `electron-builder`.
-Earlier automatic-fix and override attempts did not produce a validated clean
-dependency tree. The final review still finds both advisories, with npm
-reporting `fixAvailable: true`; this is not evidence that a compatible fix is
-impossible. The registry reports electron-builder 26.15.3 and plist 5.0.0,
-whose xmldom dependency is ^0.9.10. Updating the relevant dependency tree still
-requires compatibility and Windows packaging verification before closure.
-Dependabot provides update proposals; it does not resolve this open finding
-by itself. The shipped runtime audit is currently clean.
+On 2026-09-23 the two previously tracked high-severity packaging findings
+were fixed in the lockfile: `@xmldom/xmldom` 0.8.13 -> 0.8.15 and `js-yaml`
+4.3.1 -> 4.3.2. Both updates satisfy the existing dependency ranges; no
+override, major-version replacement or advisory suppression was required.
+The lockfile also now matches the manifest's existing exact Electron 44.4.3
+constraint; Electron itself was not upgraded in this follow-up.
+
+The full `npm audit --json` returned zero vulnerabilities, `npm ls` confirmed
+both installed versions, and the Windows build produced the NSIS installer
+after successfully probing the standalone backend. No exception remains for
+these two findings. Audit results are time-specific and must be checked again
+on future dependency updates. See the
+[verification record](verification/2026-09-23-maintenance-followup.md) for the
+commands and the distinction between packaging and installed-app acceptance.

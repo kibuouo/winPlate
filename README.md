@@ -148,7 +148,7 @@ displayed address if the iPhone cannot connect.
 - [Dependency maintenance](docs/dependency-maintenance.md)
 - [Security boundaries](SECURITY.md)
 - [Whole maintenance round review](docs/verification/2026-09-22-maintenance-closeout.md)
-- [Current verification record](docs/verification/2026-09-22-current-version.md)
+- [Current verification record](docs/verification/2026-09-23-maintenance-followup.md)
 - [Historical verification archive](docs/verification/archive/README.md)
 - [Windows client guide](apps/Windows/README.md)
 - [macOS client guide](apps/macOS/README.md)

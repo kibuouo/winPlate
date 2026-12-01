@@ -1,0 +1,53 @@
+@media (max-width: 920px) {
+  .dashboard-grid { grid-template-columns: 1fr; }
+  .weather-dashboard-card { grid-column: auto; grid-template-columns: 1fr; }
+  .weather-alert-card { grid-template-columns: 1fr; }
+  .weather-alert-badge { justify-self: start; }
+  .weather-forecast-list { padding: 20px 0 0; border-top: 1px solid var(--border); border-left: 0; }
+  .dashboard-card { min-height: 170px; }
+  .github-dashboard-card,
+  .dashboard-codex-card { min-height: auto; }
+  .usage-window-grid { grid-template-columns: 1fr; }
+  .main-content-header { top: 24px; right: 28px; }
+  #page-content { padding: 34px 28px 34px; }
+  .titlebar-clock { padding-inline: 10px; }
+  .github-profile-bar { align-items: flex-start; flex-wrap: wrap; }
+  .github-profile-metrics { flex: 1 1 280px; }
+  .github-profile-actions { min-width: 150px; margin-left: 0; }
+  .github-detail-grid { grid-template-columns: 1fr; }
+  .github-profile-copy h1 { font-size: 20px; }
+}
+@media (max-width: 560px) {
+  .github-profile-bar { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 12px; }
+  .github-profile-bar { min-height: 0; }
+  .github-profile-avatar { width: 64px; height: 64px; flex-basis: 64px; }
+  .github-profile-copy { min-width: 0; }
+  .github-profile-metrics { grid-column: 1 / -1; min-width: 0; }
+  .titlebar-clock .system-date { display: none; }
+  .dashboard-heading-actions,
+  .github-heading-actions { align-self: start; }
+  .github-profile-actions { grid-column: 1 / -1; min-width: 0; grid-template-columns: 1fr auto; grid-template-rows: auto; align-items: center; justify-items: stretch; }
+  .github-profile-status, .github-profile-open { align-self: center; }
+  .github-profile-open { justify-self: end; }
+  .github-contribution-card { padding: 16px; }
+  .github-card-heading { align-items: flex-start; gap: 12px; }
+  .github-calendar-title { gap: 10px; }
+  .github-calendar-period strong, .github-calendar-period b { font-size: 20px; }
+  .github-calendar-weekdays, .github-calendar-grid { column-gap: 5px; }
+  .github-calendar-grid { grid-auto-rows: 30px; }
+  .github-calendar-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 14px; }
+  .github-calendar-stats > div:nth-child(2) { border-right: 0; }
+  .github-calendar-stats > div:nth-child(3) { padding-left: 0; }
+  .github-dashboard-top { align-items: stretch; flex-direction: column; }
+  .github-dashboard-top .service-health { align-self: flex-start; }
+  .github-dashboard-stats { grid-template-columns: 1fr; }
+  .github-dashboard-stats > div { border-right: 0; border-bottom: 1px solid rgba(255,255,255,.08); }
+  .github-dashboard-stats > div:last-child { border-bottom: 0; }
+  .dashboard-github-repository {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+  html[data-theme="light"] .github-dashboard-stats > div {
+    border-bottom-color: rgba(24, 24, 27, .08);
+  }
+}

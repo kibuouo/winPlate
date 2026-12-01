@@ -9,7 +9,8 @@ function readSource(...segments) {
 }
 
 function readStyles() {
-  return `${readSource("styles-capsule.css")}\n${readSource("styles.css")}`;
+  return Array.from(readSource("index.html").matchAll(/<link rel="stylesheet" href="([^"]+)">/g),
+    (match) => readSource(match[1])).join("\n");
 }
 
 function sourceSection(source, startMarker, endMarker) {
@@ -262,9 +263,7 @@ test("connected services use one status-led card system while preserving service
 test("GitHub workspace exposes annual navigation, Git commit history, and maintained repositories", () => {
   const appSource = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
   const styles = readStyles();
-  const githubStart = appSource.indexOf("function formattedGithubMonthLabel");
-  const githubEnd = appSource.indexOf("const previewIcons", githubStart);
-  const githubSource = appSource.slice(githubStart, githubEnd);
+  const githubSource = readSource("githubView.js");
 
   assert.match(githubSource, /function githubYearHeatmap/);
   assert.match(githubSource, /data-contribution-month/);
@@ -279,8 +278,8 @@ test("GitHub workspace exposes annual navigation, Git commit history, and mainta
   assert.match(githubSource, /function githubRepositoryCards/);
   assert.match(githubSource, /github\.repositories/);
   assert.doesNotMatch(githubSource, /Pinned repository/);
-  assert.match(appSource, /function revealSelectedGithubMonth\(\)/);
-  assert.match(appSource, /strip\.scrollLeft = Math\.min\(maximumScroll, Math\.max\(0, selectedEnd - strip\.clientWidth \+ 2\)\)/);
+  assert.match(githubSource, /function revealSelectedGithubMonth\(\)/);
+  assert.match(githubSource, /strip\.scrollLeft = Math\.min\(maximumScroll, Math\.max\(0, selectedEnd - strip\.clientWidth \+ 2\)\)/);
   assert.match(appSource, /function bindGithubControls\(\) \{\s*revealSelectedGithubMonth\(\);/);
   assert.match(appSource, /pageContent\.onchange = \(event\) =>/);
   assert.match(styles, /\.github-year-heatmap-scroll\s*\{[^}]*overflow-x:\s*auto/);

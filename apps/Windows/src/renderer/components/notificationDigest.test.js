@@ -96,7 +96,7 @@ test("unread filter keeps the opened notification visible after it is marked rea
 });
 
 test("long notification titles truncate before fixed status badges", () => {
-  const styles = fs.readFileSync(path.join(__dirname, "..", "styles.css"), "utf8");
+  const styles = fs.readFileSync(path.join(__dirname, "..", "styles", "notifications.css"), "utf8");
   const titleRule = styles.match(/\.notification-timeline-title strong \{([^}]*)\}/)?.[1] || "";
   const unreadRule = styles.match(/\.notification-timeline-title \.unread-badge \{([^}]*)\}/)?.[1] || "";
   const updateRule = styles.match(/\.notification-timeline-title \.notification-update-count \{([^}]*)\}/)?.[1] || "";
@@ -110,7 +110,7 @@ test("long notification titles truncate before fixed status badges", () => {
 });
 
 test("expanded notification conversations keep every message readable", () => {
-  const styles = fs.readFileSync(path.join(__dirname, "..", "styles.css"), "utf8");
+  const styles = fs.readFileSync(path.join(__dirname, "..", "styles", "notifications.css"), "utf8");
   const bodyRule = styles.match(/\.notification-inline-summary-body \{([^}]*)\}/)?.[1] || "";
   const detailBodyRule = styles.match(/\.notification-inline-summary-body \.notification-detail-body p \{([^}]*)\}/)?.[1] || "";
   const updatesRule = styles.match(/\.notification-conversation-updates p \{([^}]*)\}/)?.[1] || "";
