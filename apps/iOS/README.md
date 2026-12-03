@@ -87,7 +87,7 @@ internet, and does not request write access.
 - Windows also keeps up to seven days of de-duplicated heart-rate sample
   summaries for the heart-rate trend chart.
 
-Weather, Codex / Grok usage, and DeepSeek balance can sync to the iPhone
+Weather, Codex / Antigravity usage, and DeepSeek balance can sync to the iPhone
 over the local connection. API keys and other secrets are not included.
 The Windows receiver opens only port `8766` and uses a WinPlate-generated
 pairing token. The existing local API still binds solely to

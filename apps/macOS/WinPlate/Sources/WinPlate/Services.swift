@@ -446,7 +446,7 @@ enum CodexTokenUsageReader {
     }
 }
 
-/// Shared hourly/daily bucketing for agent token trend charts (Codex + SuperGrok).
+/// Shared hourly/daily bucketing for agent token trend charts (Codex + Antigravity).
 enum AgentTokenUsageAggregator {
     struct Entry {
         let date: Date
@@ -731,9 +731,9 @@ struct DeepSeekConfiguration: Sendable {
     let baseURL: String
 }
 
-// MARK: - SuperGrok (Grok CLI login + billing; display remaining after invert)
+// MARK: - Antigravity (agy -p "/usage" --output-format json + local transcript tokens)
 
-actor GrokUsageClient {
+actor AntigravityUsageClient {
     private var cached: (UsageSnapshot, Date)?
 
     func read(force: Bool) async -> ResultValue<UsageSnapshot> {
@@ -741,30 +741,30 @@ actor GrokUsageClient {
             // In-TTL reuse is still live. Cached is only for failed-fetch fallback.
             return .init(value: cached.0, error: nil)
         }
-        let usage = await ProcessGrokUsageReader.read()
+        let usage = await ProcessAntigravityUsageReader.read()
         if usage.status == "Normal" {
             cached = (usage, Date())
             return .init(value: usage, error: nil)
         }
         if usage.status == "Unconfigured" {
-            return .init(value: usage, error: "SuperGrok 未登录（运行 grok login）")
+            return .init(value: usage, error: "Antigravity 未登录或未安装 agy CLI")
         }
         // Preserve last good snapshot when a forced refresh times out / fails.
         if let cached, cached.0.isAvailable {
-            return .init(value: cached.0.markingCached(), error: "SuperGrok 用量暂时不可用")
+            return .init(value: cached.0.markingCached(), error: "Antigravity 用量暂时不可用")
         }
-        return .init(value: usage, error: "SuperGrok 用量不可用")
+        return .init(value: usage, error: "Antigravity 用量不可用")
     }
 }
 
-actor GrokTokenUsageClient {
+actor AntigravityTokenUsageClient {
     private var cached: (CodexTokenUsage, Date)?
 
     func read(force: Bool) async -> ResultValue<CodexTokenUsage> {
         if !force, let cached, Date().timeIntervalSince(cached.1) < 60 {
             return .init(value: cached.0, error: nil)
         }
-        let usage = await GrokTokenUsageReader.read()
+        let usage = await AntigravityTokenUsageReader.read()
         if usage.isAvailable {
             cached = (usage, Date())
         }
@@ -772,20 +772,11 @@ actor GrokTokenUsageClient {
     }
 }
 
-/// Reads SuperGrok token trends from local Grok CLI session updates.
-/// Each prompt samples rising `_meta.totalTokens`; we keep the max per `promptId`
-/// (same final-total polarity as Codex turns) then bucket hourly/daily.
-enum GrokTokenUsageReader {
+/// Reads Antigravity token trends from local `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`.
+enum AntigravityTokenUsageReader {
     private static let historyHorizonDays = 30
-    /// Cap total work so Agent refresh cannot stall on huge session trees.
     private static let readTimeoutSeconds: TimeInterval = 4
-    private static let maxFiles = 24
-
-    private struct PromptSample {
-        var minTokens: Int64
-        var maxTokens: Int64
-        var date: Date
-    }
+    private static let maxFiles = 48
 
     static func read(now: Date = Date(), calendar: Calendar = .current) async -> CodexTokenUsage {
         await withCheckedContinuation { continuation in
@@ -801,8 +792,7 @@ enum GrokTokenUsageReader {
             value: -historyHorizonDays,
             to: calendar.startOfDay(for: now)
         ) ?? now.addingTimeInterval(-TimeInterval(historyHorizonDays) * 86_400)
-        let cutoff = Int64(earliestDay.timeIntervalSince1970.rounded(.down))
-        let files = sessionUpdateURLs(modifiedAfter: earliestDay)
+        let files = transcriptURLs(modifiedAfter: earliestDay)
         guard !files.isEmpty else { return .unavailable }
 
         let deadline = Date().addingTimeInterval(readTimeoutSeconds)
@@ -813,7 +803,6 @@ enum GrokTokenUsageReader {
             guard let handle = try? FileHandle(forReadingFrom: file) else { continue }
             defer { try? handle.close() }
             anyReadable = true
-            // Stream line-by-line instead of loading multi‑MB sessions at once.
             var buffer = Data()
             while Date() < deadline, let chunk = try? handle.read(upToCount: 64 * 1024), !chunk.isEmpty {
                 buffer.append(chunk)
@@ -830,235 +819,343 @@ enum GrokTokenUsageReader {
             }
         }
         guard anyReadable else { return .unavailable }
-        return parse(lines: lines, cutoff: cutoff, now: now, calendar: calendar)
+        return parse(lines: lines, cutoff: earliestDay, now: now, calendar: calendar)
     }
 
-    /// Parses ACP `session/update` JSONL lines. Keeps max `totalTokens` per `promptId`.
+    /// Parses Antigravity `transcript.jsonl` lines and sums `input_tokens + cache_read_tokens + output_tokens`.
     static func parse(
         lines: [String],
-        cutoff: Int64 = 0,
+        cutoff: Date = .distantPast,
         now: Date,
         calendar: Calendar = .current
     ) -> CodexTokenUsage {
-        var byPrompt = [String: PromptSample]()
+        var entries = [AgentTokenUsageAggregator.Entry]()
         for line in lines {
-            guard
-                let data = line.data(using: .utf8),
-                let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            guard line.contains("input_tokens") || line.contains("output_tokens") || line.contains("total_tokens"),
+                  let data = line.data(using: .utf8),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             else { continue }
 
-            let timestamp = int64(root["timestamp"])
-            guard let timestamp, timestamp >= cutoff else { continue }
-
-            let meta = (root["params"] as? [String: Any])?["_meta"] as? [String: Any]
-            guard
-                let meta,
-                let promptID = meta["promptId"] as? String,
-                !promptID.isEmpty,
-                let tokens = int64(meta["totalTokens"]),
-                tokens >= 0
+            guard let date = parseTimestamp(root["created_at"] ?? root["timestamp"]),
+                  date >= cutoff
             else { continue }
 
-            let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
-            if var existing = byPrompt[promptID] {
-                existing.minTokens = min(existing.minTokens, tokens)
-                if tokens >= existing.maxTokens {
-                    existing.maxTokens = tokens
-                    existing.date = date
-                }
-                byPrompt[promptID] = existing
+            let total: Int64
+            if let explicit = nonNegativeInt64(root["total_tokens"]) {
+                total = explicit
             } else {
-                byPrompt[promptID] = PromptSample(minTokens: tokens, maxTokens: tokens, date: date)
+                total = (nonNegativeInt64(root["input_tokens"]) ?? 0)
+                    + (nonNegativeInt64(root["cache_read_tokens"]) ?? 0)
+                    + (nonNegativeInt64(root["output_tokens"]) ?? 0)
             }
-        }
-
-        // Prefer in-prompt growth (new context this turn); fall back to peak when only one sample.
-        let entries = byPrompt.values.map { sample -> AgentTokenUsageAggregator.Entry in
-            let grown = sample.maxTokens - sample.minTokens
-            let tokens = grown > 0 ? grown : sample.maxTokens
-            return .init(date: sample.date, tokens: tokens)
+            guard total > 0 else { continue }
+            entries.append(.init(date: date, tokens: total))
         }
         return AgentTokenUsageAggregator.aggregate(entries: entries, now: now, calendar: calendar)
     }
 
-    private static func int64(_ value: Any?) -> Int64? {
+    private static func nonNegativeInt64(_ value: Any?) -> Int64? {
+        let parsed: Int64?
         switch value {
-        case let number as Int64: return number
-        case let number as Int: return Int64(number)
-        case let number as Double: return Int64(number.rounded())
-        case let number as NSNumber: return number.int64Value
-        case let text as String: return Int64(text)
-        default: return nil
+        case let number as Int64: parsed = number
+        case let number as Int: parsed = Int64(number)
+        case let number as Double where number.isFinite: parsed = Int64(number)
+        case let number as NSNumber: parsed = number.int64Value
+        case let text as String: parsed = Int64(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        default: parsed = nil
         }
+        guard let parsed, parsed >= 0 else { return nil }
+        return parsed
     }
 
-    private static func sessionUpdateURLs(
+    private static func parseTimestamp(_ value: Any?) -> Date? {
+        if let text = value as? String {
+            return ProcessAntigravityUsageReader.parseISODate(text)
+        }
+        if let number = value as? Double, number.isFinite {
+            return Date(timeIntervalSince1970: number > 1e12 ? number / 1000 : number)
+        }
+        if let number = value as? Int {
+            let seconds = Double(number)
+            return Date(timeIntervalSince1970: seconds > 1e12 ? seconds / 1000 : seconds)
+        }
+        return nil
+    }
+
+    private static func transcriptURLs(
         modifiedAfter: Date,
         home: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> [URL] {
-        let root = home.appendingPathComponent(".grok/sessions", isDirectory: true)
-        guard
-            let enumerator = FileManager.default.enumerator(
-                at: root,
-                includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
-                options: [.skipsHiddenFiles]
-            )
-        else { return [] }
+        let root: URL
+        if let custom = ProcessInfo.processInfo.environment["ANTIGRAVITY_HOME"],
+           !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            root = URL(fileURLWithPath: custom, isDirectory: true)
+        } else {
+            root = home.appendingPathComponent(".gemini/antigravity", isDirectory: true)
+        }
+        let brainRoot = root.appendingPathComponent("brain", isDirectory: true)
+        guard let children = try? FileManager.default.contentsOfDirectory(
+            at: brainRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
 
         var files = [(url: URL, modified: Date)]()
-        for case let url as URL in enumerator {
-            guard url.lastPathComponent == "updates.jsonl" else { continue }
-            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey])
-            let modified = values?.contentModificationDate ?? .distantPast
+        for dir in children {
+            let candidate = dir
+                .appendingPathComponent(".system_generated", isDirectory: true)
+                .appendingPathComponent("logs", isDirectory: true)
+                .appendingPathComponent("transcript.jsonl")
+            guard let values = try? candidate.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
+                  values.isRegularFile == true
+            else { continue }
+            let modified = values.contentModificationDate ?? .distantPast
             if modified >= modifiedAfter {
-                files.append((url, modified))
+                files.append((candidate, modified))
             }
         }
-        // Newest sessions first so a timeout still captures recent usage.
         return files.sorted { $0.modified > $1.modified }.map(\.url)
     }
 }
 
-/// Reads SuperGrok quota using the same local login as Grok CLI.
-/// Upstream `creditUsagePercent` is **used**; we invert to **remaining** for UI parity with Codex.
-/// A fresh billing period may omit `creditUsagePercent` while reporting `historyLen: 0`;
-/// that shape means zero usage and therefore 100% remaining.
-enum ProcessGrokUsageReader {
-    static let source = "grok-cli"
-    static let billingURL = URL(string: "https://cli-chat-proxy.grok.com/v1/billing?format=credits")!
+/// Reads Antigravity quota via `agy -p "/usage" --output-format json`.
+enum ProcessAntigravityUsageReader {
+    static let source = "antigravity-cli"
 
     static func read() async -> UsageSnapshot {
-        let live = await withTaskGroup(of: UsageSnapshot.self) { group in
-            group.addTask { await query() }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(8))
-                return .unavailable(source: source)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: readSynchronously())
             }
-            let first = await group.next() ?? .unavailable(source: source)
-            group.cancelAll()
-            return first
         }
-        if live.isAvailable { return live }
-
-        // Grok CLI records the last successful billing response locally. This keeps
-        // the dashboard useful during a transient proxy/DNS outage and matches the
-        // fallback already used by the Windows client.
-        if let fromLog = readUsageFromGrokLogs(), fromLog.isAvailable {
-            return fromLog
-        }
-        return live
     }
 
-    private static func query() async -> UsageSnapshot {
-        guard let token = loadAccessToken() else {
+    private static func readSynchronously(now: Date = Date()) -> UsageSnapshot {
+        guard let executable = resolveExecutable() else {
             return .unconfigured(source: source)
         }
-        var request = URLRequest(url: billingURL)
-        request.timeoutInterval = 6
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("cli", forHTTPHeaderField: "x-grok-client-mode")
-        request.setValue("WinPlate/0.2", forHTTPHeaderField: "User-Agent")
+
+        let process = Process()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = ["-p", "/usage", "--output-format", "json"]
+        process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        var stdoutData = Data()
+        var stderrData = Data()
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse else {
+            try process.run()
+            let readGroup = DispatchGroup()
+            readGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                readGroup.leave()
+            }
+            readGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                readGroup.leave()
+            }
+
+            let deadline = Date().addingTimeInterval(10)
+            while process.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if process.isRunning {
+                process.terminate()
+                process.waitUntilExit()
                 return .unavailable(source: source)
             }
-            if http.statusCode == 401 || http.statusCode == 403 {
-                return .unconfigured(source: source)
-            }
-            guard (200..<300).contains(http.statusCode) else {
-                return .unavailable(source: source)
-            }
-            return parseBilling(data)
+            process.waitUntilExit()
+            readGroup.wait()
         } catch {
             return .unavailable(source: source)
         }
-    }
 
-    /// Reads `~/.grok/auth.json`. Never logs the token.
-    static func loadAccessToken(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
-        let path = home.appendingPathComponent(".grok/auth.json")
-        guard let data = try? Data(contentsOf: path),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
-        for value in object.values {
-            guard let entry = value as? [String: Any],
-                  let key = entry["key"] as? String
-            else { continue }
-            let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { return trimmed }
+        if process.terminationStatus == 2 {
+            return .unconfigured(source: source)
         }
-        return nil
-    }
-
-    /// `creditUsagePercent` is consumed; store **remaining** = 100 − used (same polarity as Codex UI).
-    static func parseBilling(_ data: Data) -> UsageSnapshot {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        if process.terminationStatus != 0 && stdoutData.isEmpty {
+            let errText = String(data: stderrData, encoding: .utf8) ?? ""
+            if errText.localizedCaseInsensitiveContains("auth")
+                || errText.localizedCaseInsensitiveContains("login")
+                || errText.localizedCaseInsensitiveContains("sign in") {
+                return .unconfigured(source: source)
+            }
             return .unavailable(source: source)
         }
-        let config = (root["config"] as? [String: Any]) ?? root
-        return parseBillingConfig(config)
+        return parseUsage(stdoutData, now: now)
     }
 
-    static func readUsageFromGrokLogs(
+    static func resolveExecutable(
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
-        now: Date = Date()
-    ) -> UsageSnapshot? {
-        let path = home.appendingPathComponent(".grok/logs/unified.jsonl")
-        guard let text = try? String(contentsOf: path, encoding: .utf8) else { return nil }
-
-        for line in text.split(whereSeparator: \.isNewline).reversed() {
-            guard line.contains("billing: fetched credits config"),
-                  let data = String(line).data(using: .utf8),
-                  let entry = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let context = entry["ctx"] as? [String: Any],
-                  let config = context["config"] as? [String: Any]
-            else { continue }
-
-            if let timestamp = entry["ts"] as? String,
-               let loggedAt = parseISODate(timestamp),
-               now.timeIntervalSince(loggedAt) > 7 * 24 * 60 * 60 {
-                return .unavailable(source: "grok-cli-log")
-            }
-
-            return parseBillingConfig(
-                config,
-                sourceName: "grok-cli-log"
-            )
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String? {
+        var candidates = [String]()
+        if let configured = environment["AGY_CLI_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !configured.isEmpty {
+            candidates.append(configured)
         }
-        return nil
+        if let pathEnv = environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") where !dir.isEmpty {
+                candidates.append(String(dir) + "/agy")
+            }
+        }
+        candidates.append(contentsOf: [
+            home.appendingPathComponent(".local/bin/agy").path,
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+        ])
+        return candidates.first(where: FileManager.default.isExecutableFile(atPath:))
     }
 
-    private static func parseBillingConfig(
-        _ config: [String: Any],
-        sourceName: String = source
-    ) -> UsageSnapshot {
-        let rawUsed = config["creditUsagePercent"] as? Double
-            ?? (config["creditUsagePercent"] as? Int).map(Double.init)
-            ?? ((config["historyLen"] as? Int) == 0 ? 0 : nil)
-        guard let rawUsed else {
+    static func parseUsage(_ data: Data, now: Date = Date(), sourceName: String = source) -> UsageSnapshot {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            if let text = String(data: data, encoding: .utf8) {
+                return parseUsageText(text, now: now, sourceName: sourceName)
+            }
             return .unavailable(source: sourceName)
         }
-        let used = max(0, min(100, rawUsed))
-        let remaining = max(0, min(100, 100 - used))
-        let resetText = formatPeriodEnd(
-            config["billingPeriodEnd"] as? String
-                ?? (config["currentPeriod"] as? [String: Any])?["end"] as? String
-        )
+
+        if let status = root["status"] as? String, status.uppercased() != "SUCCESS" {
+            let errorMessage = (root["error"] as? String) ?? (root["response"] as? String) ?? ""
+            if errorMessage.localizedCaseInsensitiveContains("auth")
+                || errorMessage.localizedCaseInsensitiveContains("api key")
+                || errorMessage.localizedCaseInsensitiveContains("sign in") {
+                return .unconfigured(source: sourceName)
+            }
+            return .unavailable(source: sourceName)
+        }
+
+        let commandData = (root["command"] as? [String: Any])?["data"] as? [String: Any]
+        let rawGroups = (commandData?["groups"] as? [[String: Any]])
+            ?? ((root["data"] as? [String: Any])?["groups"] as? [[String: Any]])
+            ?? (root["groups"] as? [[String: Any]])
+
+        guard let rawGroups else {
+            if let responseText = root["response"] as? String, !responseText.isEmpty {
+                return parseUsageText(responseText, now: now, sourceName: sourceName)
+            }
+            return .unavailable(source: sourceName)
+        }
+
+        var selectedWeekly: UsageWindow?
+        var selectedFiveHour: UsageWindow?
+        var fallbackWeekly: UsageWindow?
+        var fallbackFiveHour: UsageWindow?
+
+        for group in rawGroups {
+            let groupName = (group["name"] as? String) ?? ""
+            let isGemini = groupName.localizedCaseInsensitiveContains("gemini")
+            let buckets = (group["buckets"] as? [[String: Any]]) ?? []
+            var groupWeekly: UsageWindow?
+            var groupFiveHour: UsageWindow?
+
+            for bucket in buckets {
+                if (bucket["disabled"] as? Bool) == true { continue }
+                guard let pct = remainingPercent(from: bucket) else { continue }
+                let reset = formatPeriodEnd(
+                    (bucket["reset_time"] as? String) ?? (bucket["resetTime"] as? String),
+                    now: now
+                )
+                let windowObj = UsageWindow(remainingPct: pct, resetText: reset)
+                let kind = ((bucket["window"] as? String) ?? "").lowercased()
+                let id = ((bucket["id"] as? String) ?? "").lowercased()
+                let name = ((bucket["name"] as? String) ?? "").lowercased()
+
+                if kind == "weekly" || id.contains("weekly") || name.contains("weekly") {
+                    if groupWeekly == nil { groupWeekly = windowObj }
+                } else if kind == "5h" || id.contains("5h") || name.contains("five hour") {
+                    if groupFiveHour == nil { groupFiveHour = windowObj }
+                }
+            }
+
+            if isGemini {
+                selectedWeekly = groupWeekly
+                selectedFiveHour = groupFiveHour
+                break
+            }
+            if fallbackWeekly == nil && fallbackFiveHour == nil && (groupWeekly != nil || groupFiveHour != nil) {
+                fallbackWeekly = groupWeekly
+                fallbackFiveHour = groupFiveHour
+            }
+        }
+
+        let weekly = selectedWeekly ?? fallbackWeekly
+        let fiveHour = selectedFiveHour ?? fallbackFiveHour
+        guard let primary = weekly ?? fiveHour else {
+            return .unavailable(source: sourceName)
+        }
+
         return UsageSnapshot(
             source: sourceName,
             status: "Normal",
-            remainingPct: remaining,
-            resetText: resetText,
-            windows: nil,
+            remainingPct: primary.remainingPct,
+            resetText: primary.resetText,
+            windows: UsageWindows(fiveHour: fiveHour, sevenDay: weekly),
             balances: []
         )
     }
 
-    private static func formatPeriodEnd(_ iso: String?) -> String? {
-        guard let iso, let end = parseISODate(iso) else { return nil }
-        let minutes = max(0, Int(end.timeIntervalSinceNow.rounded(.up) / 60))
+    static func parseUsageText(_ text: String, now: Date = Date(), sourceName: String = source) -> UsageSnapshot {
+        var weekly: UsageWindow?
+        var fiveHour: UsageWindow?
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let parts = rawLine.split(separator: "\t", omittingEmptySubsequences: false).map {
+                String($0).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard parts.count >= 3 else { continue }
+            let groupName = parts[0]
+            let bucketName = parts[1]
+            let valueText = parts[2]
+            if valueText.caseInsensitiveCompare("disabled") == .orderedSame { continue }
+            let cleaned = valueText.replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)
+            guard let rawPct = Double(cleaned), rawPct.isFinite else { continue }
+            let pct = max(0, min(100, rawPct.rounded()))
+            let reset = parts.count >= 4 ? formatPeriodEnd(parts[3], now: now) : nil
+            let isGemini = groupName.localizedCaseInsensitiveContains("gemini")
+            let windowObj = UsageWindow(remainingPct: pct, resetText: reset)
+            if bucketName.localizedCaseInsensitiveContains("weekly") {
+                if isGemini || weekly == nil { weekly = windowObj }
+            } else if bucketName.localizedCaseInsensitiveContains("five hour") || bucketName.localizedCaseInsensitiveContains("5h") {
+                if isGemini || fiveHour == nil { fiveHour = windowObj }
+            }
+        }
+        guard let primary = weekly ?? fiveHour else {
+            return .unavailable(source: sourceName)
+        }
+        return UsageSnapshot(
+            source: sourceName,
+            status: "Normal",
+            remainingPct: primary.remainingPct,
+            resetText: primary.resetText,
+            windows: UsageWindows(fiveHour: fiveHour, sevenDay: weekly),
+            balances: []
+        )
+    }
+
+    private static func remainingPercent(from bucket: [String: Any]) -> Double? {
+        if let fraction = bucket["remaining_fraction"] as? Double, fraction.isFinite {
+            return max(0, min(100, (fraction * 100).rounded()))
+        }
+        if let fraction = bucket["remaining_fraction"] as? Int {
+            return max(0, min(100, Double(fraction * 100)))
+        }
+        if let pct = bucket["remainingPct"] as? Double, pct.isFinite {
+            return max(0, min(100, pct.rounded()))
+        }
+        if let pct = bucket["remainingPct"] as? Int {
+            return max(0, min(100, Double(pct)))
+        }
+        return nil
+    }
+
+    static func formatPeriodEnd(_ iso: String?, now: Date = Date()) -> String? {
+        guard let iso, !iso.isEmpty, let end = parseISODate(iso) else { return nil }
+        let minutes = max(0, Int((end.timeIntervalSince(now) / 60).rounded(.up)))
         let days = minutes / 1_440
         let hours = (minutes % 1_440) / 60
         let remainder = minutes % 60
@@ -1067,7 +1164,7 @@ enum ProcessGrokUsageReader {
         return "\(remainder)m"
     }
 
-    private static func parseISODate(_ value: String) -> Date? {
+    static func parseISODate(_ value: String) -> Date? {
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let date = fractional.date(from: value) { return date }

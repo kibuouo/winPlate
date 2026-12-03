@@ -94,12 +94,12 @@ test("overview cards navigate to their module while preserving nested controls a
   assert.match(styles, /\.dashboard-card\[data-dashboard-target\]:focus-visible/);
 });
 
-test("SuperGrok renders the remaining quota derived from Grok usage", () => {
+test("Antigravity renders the remaining quota derived from agy CLI usage", () => {
   const source = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
 
-  assert.match(source, /usageRow\("7d", supergrok\)/);
-  assert.match(source, /dashboardCodexRow\("SuperGrok", supergrok, \{ icon: grokBrandIcon, period: "7 天" \}\)/);
-  assert.match(source, /id: "supergrok"/);
+  assert.match(source, /usageRow\("7d", antigravityWeekly\)/);
+  assert.match(source, /dashboardCodexRow\("Antigravity", antigravity, \{ icon: antigravityBrandIcon, period: "7 天" \}\)/);
+  assert.match(source, /id: "antigravity"/);
   assert.match(source, /const percentage = normalizePercent\(usage\?\.remainingPct\)/);
 });
 
@@ -111,7 +111,7 @@ test("overview groups ChatGPT quota windows below their provider", () => {
   assert.match(dashboardSource, /<strong>ChatGPT<\/strong>/);
   assert.match(dashboardSource, /dashboardCodexRow\("5 小时", fiveHour, \{ nested: true \}\)/);
   assert.match(dashboardSource, /dashboardCodexRow\("7 天", sevenDay, \{ nested: true \}\)/);
-  assert.match(dashboardSource, /dashboardCodexRow\("SuperGrok", supergrok, \{ icon: grokBrandIcon, period: "7 天" \}\)/);
+  assert.match(dashboardSource, /dashboardCodexRow\("Antigravity", antigravity, \{ icon: antigravityBrandIcon, period: "7 天" \}\)/);
   assert.doesNotMatch(dashboardSource, /ChatGPT · |dashboard-card-heading|codex-card-icon/);
   assert.match(dashboardSource, /serviceHealthBadge\(dashboardServiceHealthKind\("codex"\)\)/);
   assert.match(styles, /\.dashboard-codex-window-list\s*\{/);
@@ -129,13 +129,13 @@ test("Agent workspace prefers 7d remaining and token trends without DeepSeek cha
   assert.match(appSource, /function dashboardDeepSeekBalanceColumn\(\)/);
   assert.match(appSource, /windows\.fiveHour \|\| null/);
   assert.match(appSource, /7 天剩余/);
-  assert.match(appSource, /ChatGPT、DeepSeek、SuperGrok 的用量与额度/);
+  assert.match(appSource, /ChatGPT、DeepSeek、Antigravity 的用量与额度/);
   assert.match(appSource, /getCodexTokenUsage|refreshCodexTokenUsageData/);
   assert.match(styles, /\.agent-token-hover-card\[hidden\]\s*\{\s*display:\s*none/);
   assert.match(preloadSource, /getCodexTokenUsage/);
-  assert.match(preloadSource, /getSuperGrokTokenUsage/);
+  assert.match(preloadSource, /getAntigravityTokenUsage/);
   assert.match(mainSource, /codex:token-usage/);
-  assert.match(mainSource, /supergrok:token-usage/);
+  assert.match(mainSource, /antigravity:token-usage/);
   assert.doesNotMatch(appSource, /今日 Token|应用累计|测试 AI 调用|启用 AI 摘要/);
   assert.doesNotMatch(preloadSource, /testDeepSeekChat|SmartBrief|smart-brief/);
   assert.doesNotMatch(mainSource, /deepseekChatClient|chat\/completions/);

@@ -50,8 +50,8 @@ const { ensureHealthSyncFirewallRule } = require("./healthSyncFirewall");
 const { readCodexUsage } = require("./codexUsage");
 const { readCodexTokenUsage } = require("./codexTokenUsage");
 const { readNetworkSpeed } = require("./networkSpeed");
-const { readSuperGrokUsage } = require("./supergrokUsage");
-const { readGrokTokenUsage } = require("./grokTokenUsage");
+const { readAntigravityUsage } = require("./antigravityUsage");
+const { readAntigravityTokenUsage } = require("./antigravityTokenUsage");
 const {
   normalizeBaseUrl: normalizeDeepSeekBaseUrl,
   readDeepSeekUsage
@@ -1061,10 +1061,10 @@ if (!gotLock) {
     ipcMain.handle("codex:token-usage", (_event, options) => readCodexTokenUsage(
       (options && typeof options === "object") ? options : {}
     ));
-    ipcMain.handle("supergrok:usage", (_event, options) => readSuperGrokUsage(
+    ipcMain.handle("antigravity:usage", (_event, options) => readAntigravityUsage(
       (options && typeof options === "object") ? options : {}
     ));
-    ipcMain.handle("supergrok:token-usage", (_event, options) => readGrokTokenUsage(
+    ipcMain.handle("antigravity:token-usage", (_event, options) => readAntigravityTokenUsage(
       (options && typeof options === "object") ? options : {}
     ));
     ipcMain.on("window:set-theme", (_event, theme) => setMainWindowTheme(theme));

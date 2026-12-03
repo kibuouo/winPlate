@@ -14,7 +14,7 @@ final class MenuBarController: NSObject {
 
     init(state: AppState) {
         self.state = state
-        // Weather + heart rate + Codex/SuperGrok remaining.
+        // Weather + heart rate + Codex/Antigravity remaining.
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 408, height: 392),
@@ -86,18 +86,18 @@ final class MenuBarController: NSObject {
     }
 
     private func observeState() {
-        let serviceSummary = state.$snapshot.combineLatest(state.$codex, state.$superGrok)
+        let serviceSummary = state.$snapshot.combineLatest(state.$codex, state.$antigravity)
         let healthSummary = state.$healthSnapshot.combineLatest(state.$heartRateHistory)
         serviceSummary
             .combineLatest(healthSummary)
             .sink { [weak self] services, health in
-                let (snapshot, codex, superGrok) = services
+                let (snapshot, codex, antigravity) = services
                 let (healthSnapshot, heartRateHistory) = health
                 let heartRate = healthSnapshot.heartRate ?? heartRateHistory.last?.bpm
                 self?.updateStatusItem(
                     weather: snapshot.weather,
                     codex: codex,
-                    superGrok: superGrok,
+                    antigravity: antigravity,
                     heartRate: heartRate
                 )
             }
@@ -121,7 +121,7 @@ final class MenuBarController: NSObject {
     private func updateStatusItem(
         weather: WeatherSnapshot,
         codex: UsageSnapshot,
-        superGrok: UsageSnapshot,
+        antigravity: UsageSnapshot,
         heartRate: Double?
     ) {
         guard let button = statusItem.button else { return }
@@ -129,20 +129,20 @@ final class MenuBarController: NSObject {
             for: weather.isAvailable ? weather.temperature : nil
         )
         let sevenDayQuota = codex.sevenDay?.remainingPct.map { "\(Int($0.rounded()))%" } ?? "--%"
-        let grokQuota = superGrok.remainingPct.map { "\(Int($0.rounded()))%" } ?? "--%"
+        let agyQuota = (antigravity.sevenDay?.remainingPct ?? antigravity.remainingPct).map { "\(Int($0.rounded()))%" } ?? "--%"
         statusSummary?.update(
             temperature: temperature,
             weatherIcon: weather.isAvailable ? weather.icon : nil,
             codex: codex,
-            superGrok: superGrok,
+            antigravity: antigravity,
             heartRate: heartRate
         )
         resizeStatusItem()
         let heartRateValue = heartRate.map { "\(Int($0.rounded())) BPM" } ?? "-- BPM"
         button.toolTip =
-            "天气 \(temperature) · 心率 \(heartRateValue) · Codex 7d \(sevenDayQuota)\(statusBarStatusSuffix(codex.status)) · SuperGrok \(grokQuota)\(statusBarStatusSuffix(superGrok.status))"
+            "天气 \(temperature) · 心率 \(heartRateValue) · Codex 7d \(sevenDayQuota)\(statusBarStatusSuffix(codex.status)) · Antigravity \(agyQuota)\(statusBarStatusSuffix(antigravity.status))"
         button.setAccessibilityLabel(
-            "WinPlate，天气 \(temperature)，心率 \(heartRateValue)，Codex 7 天剩余 \(sevenDayQuota)\(statusBarStatusSpokenSuffix(codex.status))，SuperGrok 剩余 \(grokQuota)\(statusBarStatusSpokenSuffix(superGrok.status))"
+            "WinPlate，天气 \(temperature)，心率 \(heartRateValue)，Codex 7 天剩余 \(sevenDayQuota)\(statusBarStatusSpokenSuffix(codex.status))，Antigravity 剩余 \(agyQuota)\(statusBarStatusSpokenSuffix(antigravity.status))"
         )
     }
 
@@ -254,7 +254,7 @@ private final class MenuBarStatusSummary: NSView {
     private let weatherIconView = NSImageView()
     private let heartRateLabel = MenuBarStatusSummary.label(size: 10, weight: .semibold, color: .labelColor)
     private let sevenDayRow = MenuBarQuotaRow(tint: .systemBlue)
-    private let superGrokRow = MenuBarQuotaRow(tint: .systemGreen)
+    private let antigravityRow = MenuBarQuotaRow(tint: .systemGreen)
     private static var weatherIcons = [String: NSImage]()
 
     init() {
@@ -265,7 +265,7 @@ private final class MenuBarStatusSummary: NSView {
         weatherIconView.setContentHuggingPriority(.required, for: .horizontal)
         weatherIconView.setAccessibilityElement(false)
 
-        let usageStack = NSStackView(views: [sevenDayRow, superGrokRow])
+        let usageStack = NSStackView(views: [sevenDayRow, antigravityRow])
         usageStack.orientation = .vertical
         usageStack.alignment = .leading
         usageStack.spacing = 0
@@ -320,7 +320,7 @@ private final class MenuBarStatusSummary: NSView {
         temperature: String,
         weatherIcon: String?,
         codex: UsageSnapshot,
-        superGrok: UsageSnapshot,
+        antigravity: UsageSnapshot,
         heartRate: Double?
     ) {
         temperatureLabel.stringValue = temperature
@@ -331,10 +331,10 @@ private final class MenuBarStatusSummary: NSView {
             resetText: codex.sevenDay?.resetText,
             status: codex.status
         )
-        superGrokRow.update(
-            percentage: superGrok.remainingPct,
-            resetText: superGrok.resetText,
-            status: superGrok.status
+        antigravityRow.update(
+            percentage: antigravity.sevenDay?.remainingPct ?? antigravity.remainingPct,
+            resetText: antigravity.sevenDay?.resetText ?? antigravity.resetText,
+            status: antigravity.status
         )
     }
 

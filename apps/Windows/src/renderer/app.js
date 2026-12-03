@@ -144,7 +144,7 @@ function buildDesktopStatusSnapshot() {
   const github = statusData.github || mockStatus.github;
   const codex = statusData.codex || mockStatus.codex;
   const codexQuota = codexDisplayQuota(codex);
-  const superGrok = statusData.supergrok || mockStatus.supergrok;
+  const antigravity = statusData.antigravity || mockStatus.antigravity;
   const deepSeek = statusData.deepseek || mockStatus.deepseek;
   const balances = Array.isArray(deepSeek.balances) ? deepSeek.balances : [];
   const balance = balances.find((item) => String(item?.currency || "").toUpperCase() === "CNY")
@@ -193,10 +193,10 @@ function buildDesktopStatusSnapshot() {
       remainingPct: optionalNumber(codexQuota.remainingPct),
       resetText: codexQuota.resetText || codex.resetClock || null
     },
-    superGrok: {
-      status: String(superGrok.status || "Unavailable"),
-      remainingPct: optionalNumber(superGrok.remainingPct),
-      resetText: superGrok.resetText || superGrok.resetClock || null
+    antigravity: {
+      status: String(antigravity.status || "Unavailable"),
+      remainingPct: optionalNumber(antigravity.remainingPct),
+      resetText: antigravity.resetText || antigravity.resetClock || null
     },
     deepSeek: {
       status: String(deepSeek.status || "Unavailable"),
@@ -290,7 +290,7 @@ function restoreDashboardCache() {
     github: normalizeGithub(cachedStatus.github, statusData.github),
     codex: restoredCodex,
     deepseek: mergeRecord(statusData.deepseek, cachedStatus.deepseek),
-    supergrok: mergeRecord(statusData.supergrok, cachedStatus.supergrok),
+    antigravity: mergeRecord(statusData.antigravity, cachedStatus.antigravity),
     heart: mergeRecord({ ...mockStatus.heart, ...statusData.heart }, cachedStatus.heart),
     weather: mergeRecord({ ...mockStatus.weather, ...statusData.weather }, cachedStatus.weather)
   };
@@ -306,12 +306,12 @@ function restoreDashboardCache() {
       daily: Array.isArray(cached.codexTokenUsage.daily) ? cached.codexTokenUsage.daily : []
     };
   }
-  if (isRecord(cached.superGrokTokenUsage)) {
-    superGrokTokenUsage = {
+  if (isRecord(cached.antigravityTokenUsage)) {
+    antigravityTokenUsage = {
       ...emptyTokenUsage(),
-      ...cached.superGrokTokenUsage,
-      hourly: Array.isArray(cached.superGrokTokenUsage.hourly) ? cached.superGrokTokenUsage.hourly : [],
-      daily: Array.isArray(cached.superGrokTokenUsage.daily) ? cached.superGrokTokenUsage.daily : []
+      ...cached.antigravityTokenUsage,
+      hourly: Array.isArray(cached.antigravityTokenUsage.hourly) ? cached.antigravityTokenUsage.hourly : [],
+      daily: Array.isArray(cached.antigravityTokenUsage.daily) ? cached.antigravityTokenUsage.daily : []
     };
   }
   if (isRecord(cached.qweatherUsage)) qweatherUsage = { ...qweatherUsage, ...cached.qweatherUsage };
@@ -353,12 +353,12 @@ function dashboardCachePayload() {
       github: normalizeGithub(statusData.github),
       codex: statusData.codex,
       deepseek: statusData.deepseek,
-      supergrok: statusData.supergrok,
+      antigravity: statusData.antigravity,
       heart: statusData.heart,
       weather: statusData.weather
     },
     codexTokenUsage,
-    superGrokTokenUsage,
+    antigravityTokenUsage,
     qweatherUsage,
     qweatherOfficialStats,
     qweatherUsageMessage,
@@ -424,8 +424,8 @@ const emptyTokenUsage = () => ({
   updatedAt: null
 });
 let codexTokenUsage = emptyTokenUsage();
-let superGrokTokenUsage = emptyTokenUsage();
-const agentChartGranularity = { chatgpt: "hour", supergrok: "hour" };
+let antigravityTokenUsage = emptyTokenUsage();
+const agentChartGranularity = { chatgpt: "hour", antigravity: "hour" };
 let healthChartRange = "day";
 let locationWeatherPromise = null;
 let weatherSettings = { hasApiKey: false, apiHost: "devapi.qweather.com" };
@@ -502,7 +502,7 @@ const refreshController = window.WinPlateRefresh.createRefreshController({
   onHealthChange: (taskId, health) => {
     const affected = taskId === "status"
       ? ["weather", "heart"]
-      : (taskId === "deepseek" || taskId === "supergrok")
+      : (taskId === "deepseek" || taskId === "antigravity")
         ? ["codex"]
         : [taskId];
     const cachedHealth = dashboardCacheRestored
@@ -664,7 +664,7 @@ function dashboardServiceHealthKind(moduleId) {
   if (moduleId === "codex") {
     const statuses = [
       statusData.codex?.status,
-      statusData.supergrok?.status,
+      statusData.antigravity?.status,
       statusData.deepseek?.status
     ].filter(Boolean);
     if (statuses.some((status) => status === "Cached")) return "cached";
@@ -1050,7 +1050,7 @@ function settingsServiceNavButton(service, statusText) {
 
 const WORKSPACE_MODULE_COPY = Object.freeze({
   github: "Contribution heatmap, recent activity, and repositories",
-  codex: "Codex, DeepSeek, and SuperGrok usage status",
+  codex: "Codex, DeepSeek, and Antigravity usage status",
   notifications: "Cross-module alerts and local notification digest",
   mail: "QQ Mail inbox and unread alerts",
   weather: "Live weather, forecasts, and severe weather alerts",
@@ -2025,9 +2025,9 @@ const githubCardIcon = `
     <img class="github-card-icon-light-mode" src="../../assets/github-mark-dark.svg" alt="">
   </span>`;
 function brandIconMarkup(name, className = "") {
-  if (!["openai", "deepseek", "grok"].includes(name)) return "";
+  if (!["openai", "deepseek", "antigravity"].includes(name)) return "";
   // DeepSeek keeps its official blue whale as a full-color image.
-  // OpenAI / Grok use monochrome masks that follow the current theme color.
+  // OpenAI / Antigravity use monochrome masks that follow the current theme color.
   if (name === "deepseek") {
     const classes = ["agent-brand-icon", "agent-brand-icon-deepseek", "agent-brand-icon-img", className]
       .filter(Boolean)
@@ -2039,7 +2039,7 @@ function brandIconMarkup(name, className = "") {
 }
 const openaiBrandIcon = brandIconMarkup("openai");
 const deepseekBrandIcon = brandIconMarkup("deepseek");
-const grokBrandIcon = brandIconMarkup("grok");
+const antigravityBrandIcon = brandIconMarkup("antigravity");
 // Original sidebar / capsule glyph (unchanged by the Agent rename).
 const sidebarCodexIcon = `
   <svg class="codex-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -2739,7 +2739,7 @@ function renderFloating() {
         resetText: codexQuota.resetText,
         status: codex.status,
         windows: codex.windows,
-        supergrok: statusData.supergrok,
+        antigravity: statusData.antigravity,
         deepseek: statusData.deepseek
       }
     });
@@ -2886,7 +2886,10 @@ function renderTooltip(data = {}) {
     const windows = codexQuotaWindows(data);
     const fiveHour = windows.fiveHour || null;
     const weekly = windows.sevenDay;
-    const supergrok = data.supergrok || {};
+    const antigravity = data.antigravity || {};
+    const antigravityFiveHour = antigravity.windows?.fiveHour || null;
+    const antigravityWeekly = antigravity.windows?.sevenDay || antigravity;
+    const antigravityThirdPartyWeekly = antigravity.thirdPartyQuota?.weekly || null;
     const deepseek = data.deepseek || {};
     const usageStatusLabel = (status) => {
       if (status === "Normal") return "正常";
@@ -2945,13 +2948,15 @@ function renderTooltip(data = {}) {
         <section class="codex-tooltip-block">
           <header>
             <span class="codex-tooltip-provider">
-              ${grokBrandIcon}
-              <strong>SuperGrok</strong>
+              ${antigravityBrandIcon}
+              <strong>Antigravity</strong>
             </span>
-            <span class="codex-tooltip-status ${usageStatusKind(supergrok.status)}">${escapeHtml(usageStatusLabel(supergrok.status))}</span>
+            <span class="codex-tooltip-status ${usageStatusKind(antigravity.status)}">${escapeHtml(usageStatusLabel(antigravity.status))}</span>
           </header>
           <div class="codex-tooltip-rows">
-            ${usageRow("7d", supergrok)}
+            ${usageRow("5h", antigravityFiveHour)}
+            ${usageRow("7d", antigravityWeekly)}
+            ${usageRow("3P 7d", antigravityThirdPartyWeekly)}
           </div>
         </section>
         <section class="codex-tooltip-block codex-tooltip-deepseek">
@@ -3564,7 +3569,7 @@ function dashboardCodexCard() {
   const windows = codexQuotaWindows(statusData.codex);
   const fiveHour = windows.fiveHour || null;
   const sevenDay = windows.sevenDay;
-  const supergrok = statusData.supergrok || mockStatus.supergrok;
+  const antigravity = statusData.antigravity || mockStatus.antigravity;
   return `
     <article class="dashboard-card codex-card dashboard-codex-card" data-module-id="codex" ${dashboardCardNavigationAttributes("codex")} ${moduleHealthAttributes("codex")}>
       <div class="dashboard-codex-windows">
@@ -3578,7 +3583,7 @@ function dashboardCodexCard() {
             ${sevenDay ? dashboardCodexRow("7 天", sevenDay, { nested: true }) : dashboardCodexRow("7 天", {}, { nested: true })}
           </div>
         </section>
-        ${dashboardCodexRow("SuperGrok", supergrok, { icon: grokBrandIcon, period: "7 天" })}
+        ${dashboardCodexRow("Antigravity", antigravity, { icon: antigravityBrandIcon, period: "7 天" })}
         ${dashboardDeepSeekBalanceColumn()}
       </div>
     </article>`;
@@ -4683,7 +4688,10 @@ function buildAgentUsageItems() {
   const fiveHour = windows.fiveHour || null;
   const codexStatus = codex;
   const deepseek = statusData.deepseek || {};
-  const supergrok = statusData.supergrok || mockStatus.supergrok;
+  const antigravity = statusData.antigravity || mockStatus.antigravity;
+  const agySevenDay = antigravity.windows?.sevenDay || antigravity;
+  const agyFiveHour = antigravity.windows?.fiveHour || null;
+  const agyThirdPartyWeekly = antigravity.thirdPartyQuota?.weekly || null;
   const balance = primaryDeepSeekBalance(deepseek);
   const amount = balance
     ? `${deepseekCurrencySymbol(balance.currency)}${formatDeepSeekBalance(balance)}`
@@ -4697,10 +4705,15 @@ function buildAgentUsageItems() {
       : null
   ].filter(Boolean).join(" · ");
 
-  const grokSecondary = [
-    "剩余",
-    supergrok.resetText ? `重置 ${String(supergrok.resetText).replace(/^in\s+/i, "")}` : null,
-    supergrok.subscriptionTier || null
+  const antigravitySecondary = [
+    "7 天剩余",
+    agySevenDay?.resetText ? `重置 ${String(agySevenDay.resetText).replace(/^in\s+/i, "")}` : null,
+    agyFiveHour && Number.isFinite(agyFiveHour.remainingPct)
+      ? `5 小时 ${Math.round(agyFiveHour.remainingPct)}%`
+      : null,
+    agyThirdPartyWeekly && Number.isFinite(agyThirdPartyWeekly.remainingPct)
+      ? `Claude/GPT ${Math.round(agyThirdPartyWeekly.remainingPct)}%`
+      : null
   ].filter(Boolean).join(" · ");
 
   const deepSecondary = deepseek.status === "Normal"
@@ -4725,18 +4738,18 @@ function buildAgentUsageItems() {
       updatedAt: codexStatus.updatedAt
     },
     {
-      id: "supergrok",
-      name: "SuperGrok",
-      via: "via Grok CLI",
-      icon: grokBrandIcon,
-      primary: Number.isFinite(supergrok?.remainingPct) ? `${Math.round(supergrok.remainingPct)}%` : "--%",
-      secondary: grokSecondary || "剩余",
-      status: supergrok,
-      progress: supergrok?.remainingPct ?? null,
-      tokenUsage: superGrokTokenUsage,
-      tint: "#f59e0b",
+      id: "antigravity",
+      name: "Antigravity",
+      via: "via Antigravity CLI",
+      icon: antigravityBrandIcon,
+      primary: Number.isFinite(agySevenDay?.remainingPct) ? `${Math.round(agySevenDay.remainingPct)}%` : "--%",
+      secondary: antigravitySecondary || "7 天剩余",
+      status: antigravity,
+      progress: agySevenDay?.remainingPct ?? null,
+      tokenUsage: antigravityTokenUsage,
+      tint: "#10b981",
       featured: true,
-      updatedAt: supergrok.updatedAt
+      updatedAt: antigravity.updatedAt
     },
     {
       id: "deepseek",
@@ -4760,8 +4773,8 @@ function deepseekCompactSection() {
   return agentQuotaCard(item);
 }
 
-function superGrokUsageSection() {
-  const item = buildAgentUsageItems().find((entry) => entry.id === "supergrok");
+function antigravityUsageSection() {
+  const item = buildAgentUsageItems().find((entry) => entry.id === "antigravity");
   return agentQuotaCard(item);
 }
 
@@ -4773,7 +4786,7 @@ function codexContent() {
     <div class="agent-workspace" data-module-id="codex" ${moduleHealthAttributes("codex")}>
       ${modulePageHeader({
         title: "Agent",
-        description: "ChatGPT、DeepSeek、SuperGrok 的用量与额度（统一展示剩余）",
+        description: "ChatGPT、DeepSeek、Antigravity 的用量与额度（统一展示剩余）",
         className: "codex-page-header agent-page-header",
         actions: `<button
           class="refresh-button module-refresh-button agent-refresh-button ${agentRefreshInFlight ? "refreshing" : ""}"
@@ -6445,20 +6458,20 @@ async function refreshCodexTokenUsageData({ force = false } = {}) {
   return codexTokenUsage;
 }
 
-async function refreshSuperGrokTokenUsageData({ force = false } = {}) {
-  if (!window.winplate?.getSuperGrokTokenUsage) {
-    superGrokTokenUsage = emptyTokenUsage();
-    return superGrokTokenUsage;
+async function refreshAntigravityTokenUsageData({ force = false } = {}) {
+  if (!window.winplate?.getAntigravityTokenUsage) {
+    antigravityTokenUsage = emptyTokenUsage();
+    return antigravityTokenUsage;
   }
   try {
-    superGrokTokenUsage = {
+    antigravityTokenUsage = {
       ...emptyTokenUsage(),
-      ...await window.winplate.getSuperGrokTokenUsage({ force })
+      ...await window.winplate.getAntigravityTokenUsage({ force })
     };
   } catch {
-    superGrokTokenUsage = emptyTokenUsage();
+    antigravityTokenUsage = emptyTokenUsage();
   }
-  return superGrokTokenUsage;
+  return antigravityTokenUsage;
 }
 
 async function refreshCodexData({ force = false } = {}) {
@@ -6502,30 +6515,30 @@ async function refreshDeepSeekData({ force = false } = {}) {
   return statusData.deepseek;
 }
 
-async function refreshSuperGrokData({ force = false } = {}) {
-  if (!window.winplate?.getSuperGrokUsage) {
-    statusData.supergrok = {
-      ...mockStatus.supergrok,
-      ...statusData.supergrok,
+async function refreshAntigravityData({ force = false } = {}) {
+  if (!window.winplate?.getAntigravityUsage) {
+    statusData.antigravity = {
+      ...mockStatus.antigravity,
+      ...statusData.antigravity,
       updatedAt: Date.now()
     };
-    await refreshSuperGrokTokenUsageData({ force });
+    await refreshAntigravityTokenUsageData({ force });
     updateCurrentViewDom("codex");
     scheduleDesktopStatusPublish();
-    return statusData.supergrok;
+    return statusData.antigravity;
   }
-  statusData.supergrok = {
-    ...mockStatus.supergrok,
-    ...statusData.supergrok,
-    ...await window.winplate.getSuperGrokUsage({ force })
+  statusData.antigravity = {
+    ...mockStatus.antigravity,
+    ...statusData.antigravity,
+    ...await window.winplate.getAntigravityUsage({ force })
   };
-  await refreshSuperGrokTokenUsageData({ force });
+  await refreshAntigravityTokenUsageData({ force });
   updateCurrentViewDom("codex");
   scheduleDesktopStatusPublish();
-  if (statusData.supergrok.status === "Unavailable") {
-    throw new Error(statusData.supergrok.raw || "Grok Build 用量不可用");
+  if (statusData.antigravity.status === "Unavailable") {
+    throw new Error(statusData.antigravity.raw || "Antigravity 用量不可用");
   }
-  return statusData.supergrok;
+  return statusData.antigravity;
 }
 
 async function refreshMailData({ force = false } = {}) {
@@ -6582,7 +6595,7 @@ function registerRefreshTasks() {
   });
   refreshController.register({ id: "status", refresh: refreshBackendStatus });
   refreshController.register({ id: "deepseek", refresh: refreshDeepSeekData });
-  refreshController.register({ id: "supergrok", refresh: refreshSuperGrokData });
+  refreshController.register({ id: "antigravity", refresh: refreshAntigravityData });
 }
 
 function configureRefreshTasks() {
@@ -6594,7 +6607,7 @@ function configureRefreshTasks() {
   refreshController.configure("status", { intervalMs: statusIntervals.length ? Math.min(...statusIntervals) * 1000 : 0 });
   refreshController.configure("codex", { intervalMs: moduleEnabled("codex") ? moduleRefreshSeconds("codex") * 1000 : 0 });
   refreshController.configure("deepseek", { intervalMs: moduleEnabled("codex") ? 60_000 : 0 });
-  refreshController.configure("supergrok", { intervalMs: moduleEnabled("codex") ? 60_000 : 0 });
+  refreshController.configure("antigravity", { intervalMs: moduleEnabled("codex") ? 60_000 : 0 });
   refreshController.configure("mail", { intervalMs: moduleEnabled("mail") ? moduleRefreshSeconds("mail") * 1000 : 0 });
   refreshController.configure("notifications", { intervalMs: moduleEnabled("notifications") ? moduleRefreshSeconds("notifications") * 1000 : 0 });
   refreshController.configure("network", { intervalMs: view === "floating" && moduleEnabled("network") ? moduleRefreshSeconds("network") * 1000 : 0 });
@@ -6643,7 +6656,7 @@ async function refreshStatus(options = {}) {
   const ids = [];
   if (moduleEnabled("weather") || moduleEnabled("heart")) ids.push("status");
   if (moduleEnabled("github")) ids.push("github");
-  if (moduleEnabled("codex")) ids.push("codex", "deepseek", "supergrok");
+  if (moduleEnabled("codex")) ids.push("codex", "deepseek", "antigravity");
   if (moduleEnabled("mail")) ids.push("mail");
   if (moduleEnabled("notifications")) ids.push("notifications");
   const results = await refreshController.refreshAll({
@@ -6756,7 +6769,7 @@ function bindAgentControls() {
       await Promise.allSettled([
         refreshCodexData({ force: true }),
         refreshDeepSeekData({ force: true }),
-        refreshSuperGrokData({ force: true })
+        refreshAntigravityData({ force: true })
       ]);
     } finally {
       agentRefreshInFlight = false;

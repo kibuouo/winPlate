@@ -15,7 +15,7 @@ struct MenuBarPopoverView: View {
             MenuBarOverview(
                 codex: state.codex,
                 deepSeek: state.deepSeek,
-                superGrok: state.superGrok
+                antigravity: state.antigravity
             )
             Divider()
             MenuBarWeatherOverview(weather: state.snapshot.weather, alerts: state.weatherAlerts, alertError: state.weatherAlertError)
@@ -168,18 +168,18 @@ private struct HeaderIconButton: View {
 private struct MenuBarOverview: View {
     let codex: UsageSnapshot
     let deepSeek: UsageSnapshot
-    let superGrok: UsageSnapshot
+    let antigravity: UsageSnapshot
 
     var body: some View {
         HStack(alignment: .center, spacing: 14) {
             UsageRings(
                 codex: codex.sevenDay?.remainingPct,
-                grok: superGrok.remainingPct
+                antigravity: antigravity.sevenDay?.remainingPct ?? antigravity.remainingPct
             )
             .frame(width: 126, height: 126)
 
             VStack(alignment: .leading, spacing: 7) {
-                // Codex / SuperGrok share the same compact row format (no sync timestamps).
+                // Codex / Antigravity share the same compact row format (no sync timestamps).
                 MenuBarAccountRow(
                     name: "Codex",
                     detail: providerDetail(status: codex.status, resetText: codex.sevenDay?.resetText),
@@ -189,11 +189,11 @@ private struct MenuBarOverview: View {
                     accent: .blue
                 )
                 MenuBarAccountRow(
-                    name: "SuperGrok",
-                    detail: providerDetail(status: superGrok.status, resetText: superGrok.resetText),
-                    value: superGrok.remainingPct.map { "\(Int($0.rounded()))%" } ?? "--%",
-                    available: superGrok.isAvailable,
-                    cached: superGrok.isCached,
+                    name: "Antigravity",
+                    detail: providerDetail(status: antigravity.status, resetText: antigravity.sevenDay?.resetText ?? antigravity.resetText),
+                    value: (antigravity.sevenDay?.remainingPct ?? antigravity.remainingPct).map { "\(Int($0.rounded()))%" } ?? "--%",
+                    available: antigravity.isAvailable,
+                    cached: antigravity.isCached,
                     accent: .green
                 )
                 MenuBarAccountRow(
@@ -237,8 +237,8 @@ private struct MenuBarOverview: View {
     private var overviewAccessibilityLabel: String {
         let codexSeven = codex.sevenDay?.remainingPct.map { "\(Int($0.rounded()))%" } ?? "不可用"
         let deepSeekValue = deepSeek.cnyBalance.map { "¥\($0)" } ?? "不可用"
-        let grokValue = superGrok.remainingPct.map { "\(Int($0.rounded()))%" } ?? "不可用"
-        return "Codex 7 天 \(codexSeven)；SuperGrok 剩余 \(grokValue)；DeepSeek \(deepSeekValue)"
+        let agyValue = (antigravity.sevenDay?.remainingPct ?? antigravity.remainingPct).map { "\(Int($0.rounded()))%" } ?? "不可用"
+        return "Codex 7 天 \(codexSeven)；Antigravity 剩余 \(agyValue)；DeepSeek \(deepSeekValue)"
     }
 }
 
@@ -252,21 +252,21 @@ enum DottedUsageRingMetrics {
 
 private struct UsageRings: View {
     let codex: Double?
-    let grok: Double?
+    let antigravity: Double?
 
     var body: some View {
         ZStack {
             DottedUsageRing(progress: codex, color: .blue, tickCount: 56, tickLength: 7, tickThickness: 2)
-            DottedUsageRing(progress: grok, color: .green, tickCount: 40, tickLength: 5.5, tickThickness: 1.75)
+            DottedUsageRing(progress: antigravity, color: .green, tickCount: 40, tickLength: 5.5, tickThickness: 1.75)
                 .padding(11)
             VStack(spacing: 1) {
                 ringLegend(color: .blue, value: codex)
-                ringLegend(color: .green, value: grok)
+                ringLegend(color: .green, value: antigravity)
             }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
-            "Codex 7 天剩余 \(codex.map { "\(Int($0.rounded()))%" } ?? "不可用")，SuperGrok 7 天剩余 \(grok.map { "\(Int($0.rounded()))%" } ?? "不可用")"
+            "Codex 7 天剩余 \(codex.map { "\(Int($0.rounded()))%" } ?? "不可用")，Antigravity 7 天剩余 \(antigravity.map { "\(Int($0.rounded()))%" } ?? "不可用")"
         )
     }
 

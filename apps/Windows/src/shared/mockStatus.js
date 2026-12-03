@@ -38,15 +38,16 @@ const mockStatus = {
     updatedAt: null,
     status: "Unconfigured"
   },
-  supergrok: {
-    source: "grok-build",
+  antigravity: {
+    source: "antigravity-cli",
     remainingPct: null,
     usedPct: null,
     resetText: undefined,
     resetClock: undefined,
     resetAt: null,
-    windowDays: 7,
-    subscriptionTier: null,
+    windows: { fiveHour: null, sevenDay: null },
+    groups: [],
+    thirdPartyQuota: null,
     status: "Unavailable",
     updatedAt: null,
     raw: ""

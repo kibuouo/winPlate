@@ -8,8 +8,8 @@ final class AppState: ObservableObject {
     @Published private(set) var codex = UsageSnapshot.unavailable(source: "codex-app-server")
     @Published private(set) var codexTokenUsage = CodexTokenUsage.unavailable
     @Published private(set) var deepSeek = UsageSnapshot.unconfigured
-    @Published private(set) var superGrok = UsageSnapshot.unconfigured(source: "grok-cli")
-    @Published private(set) var superGrokTokenUsage = CodexTokenUsage.unavailable
+    @Published private(set) var antigravity = UsageSnapshot.unconfigured(source: "antigravity-cli")
+    @Published private(set) var antigravityTokenUsage = CodexTokenUsage.unavailable
     @Published private(set) var mail = MailOutline.empty
     @Published private(set) var notifications = NotificationSummary.empty
     @Published private(set) var selectedMail: MailMessage?
@@ -25,7 +25,7 @@ final class AppState: ObservableObject {
     @Published private(set) var isTestingMailConnection = false
     @Published private(set) var codexError: String?
     @Published private(set) var deepSeekError: String?
-    @Published private(set) var superGrokError: String?
+    @Published private(set) var antigravityError: String?
     @Published private(set) var isRefreshing = false
     @Published private(set) var isRefreshingGitHub = false
     @Published private(set) var isRefreshingMail = false
@@ -35,7 +35,7 @@ final class AppState: ObservableObject {
     @Published private(set) var lastError: String?
     @Published private(set) var codexUpdatedAt: Date?
     @Published private(set) var deepSeekUpdatedAt: Date?
-    @Published private(set) var superGrokUpdatedAt: Date?
+    @Published private(set) var antigravityUpdatedAt: Date?
     @Published private(set) var weatherUpdatedAt: Date?
     @Published private(set) var githubContributionDetail = GitHubContributionDetail.empty
     @Published private(set) var isLoadingGitHubContributionDetail = false
@@ -69,8 +69,8 @@ final class AppState: ObservableObject {
     private let codexClient = CodexUsageClient()
     private let codexTokenClient = CodexTokenUsageClient()
     private let deepSeekClient = DeepSeekUsageClient()
-    private let grokClient = GrokUsageClient()
-    private let grokTokenClient = GrokTokenUsageClient()
+    private let antigravityClient = AntigravityUsageClient()
+    private let antigravityTokenClient = AntigravityTokenUsageClient()
     private let backend = LocalBackendSupervisor()
     private let weatherLocationProvider = WeatherLocationProvider()
     private var refreshTask: Task<Void, Never>?
@@ -190,10 +190,10 @@ final class AppState: ObservableObject {
                 remainingPct: codex.sevenDay?.remainingPct ?? codex.remainingPct,
                 resetText: codex.sevenDay?.resetText ?? codex.resetText
             ),
-            superGrok: DesktopQuotaSnapshot(
-                status: superGrok.status,
-                remainingPct: superGrok.remainingPct,
-                resetText: superGrok.resetText
+            antigravity: DesktopQuotaSnapshot(
+                status: antigravity.status,
+                remainingPct: antigravity.sevenDay?.remainingPct ?? antigravity.remainingPct,
+                resetText: antigravity.sevenDay?.resetText ?? antigravity.resetText
             ),
             deepSeek: DesktopBalanceSnapshot(
                 status: deepSeek.status,
@@ -463,30 +463,30 @@ final class AppState: ObservableObject {
                         configuration: deepSeekConfiguration,
                         force: force
                     )
-                    async let grokResult = self.grokClient.read(force: force)
-                    async let grokTokenResult = self.grokTokenClient.read(force: force)
+                    async let antigravityResult = self.antigravityClient.read(force: force)
+                    async let antigravityTokenResult = self.antigravityTokenClient.read(force: force)
                     let (
                         status,
                         codexUsage,
                         codexTokenUsageResult,
                         deepSeekUsage,
-                        grokUsage,
-                        grokTokenUsageResult
+                        antigravityUsage,
+                        antigravityTokenUsageResult
                     ) = await (
                         statusResult,
                         codexResult,
                         codexTokenResult,
                         deepSeekResult,
-                        grokResult,
-                        grokTokenResult
+                        antigravityResult,
+                        antigravityTokenResult
                     )
                     return (
                         status,
                         codexUsage,
                         codexTokenUsageResult,
                         deepSeekUsage,
-                        grokUsage,
-                        grokTokenUsageResult
+                        antigravityUsage,
+                        antigravityTokenUsageResult
                     )
                 }
                 group.addTask {
@@ -511,8 +511,8 @@ final class AppState: ObservableObject {
                 codexUsage,
                 codexTokenUsageResult,
                 deepSeekUsage,
-                grokUsage,
-                grokTokenUsageResult
+                antigravityUsage,
+                antigravityTokenUsageResult
             ) = collected
 
             guard !Task.isCancelled, refreshRequestID == requestID else { return }
@@ -581,27 +581,27 @@ final class AppState: ObservableObject {
                 deepSeek = deepSeek.markingCached()
             }
             deepSeekError = deepSeekUsage.error
-            if let grokValue = grokUsage.value {
-                if grokValue.isAvailable {
-                    superGrok = grokValue
-                    if !grokValue.isCached { superGrokUpdatedAt = Date() }
+            if let antigravityValue = antigravityUsage.value {
+                if antigravityValue.isAvailable {
+                    antigravity = antigravityValue
+                    if !antigravityValue.isCached { antigravityUpdatedAt = Date() }
                 } else {
-                    superGrok = grokValue.status == "Unconfigured"
-                        ? grokValue
-                        : (superGrok.isAvailable ? superGrok.markingCached() : grokValue)
+                    antigravity = antigravityValue.status == "Unconfigured"
+                        ? antigravityValue
+                        : (antigravity.isAvailable ? antigravity.markingCached() : antigravityValue)
                 }
-            } else if superGrok.isAvailable {
-                superGrok = superGrok.markingCached()
+            } else if antigravity.isAvailable {
+                antigravity = antigravity.markingCached()
             }
-            superGrokError = grokUsage.error
-            if let grokTokenUsage = grokTokenUsageResult.value {
-                superGrokTokenUsage = grokTokenUsage
+            antigravityError = antigravityUsage.error
+            if let agyTokenUsage = antigravityTokenUsageResult.value {
+                antigravityTokenUsage = agyTokenUsage
             }
             lastError = status.error
                 ?? weatherError
                 ?? codexUsage.error
                 ?? deepSeekUsage.error
-                ?? grokUsage.error
+                ?? antigravityUsage.error
                 ?? weatherAlertError
             sendDesktopStatusSnapshot()
         }

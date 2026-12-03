@@ -1,5 +1,5 @@
 /**
- * Shared hourly/daily bucketing for agent token trend charts (Codex + SuperGrok).
+ * Shared hourly/daily bucketing for agent token trend charts (Codex + Antigravity).
  * Mirrors macOS AgentTokenUsageAggregator.
  */
 

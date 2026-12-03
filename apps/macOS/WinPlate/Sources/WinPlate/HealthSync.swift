@@ -158,7 +158,7 @@ struct DesktopStatusSnapshot: Codable, Equatable {
     let github: DesktopGitHubSnapshot?
     let mail: DesktopMailSnapshot?
     let codex: DesktopQuotaSnapshot?
-    let superGrok: DesktopQuotaSnapshot?
+    let antigravity: DesktopQuotaSnapshot?
     let deepSeek: DesktopBalanceSnapshot?
 
     static let empty = DesktopStatusSnapshot(
@@ -168,7 +168,7 @@ struct DesktopStatusSnapshot: Codable, Equatable {
         github: nil,
         mail: nil,
         codex: nil,
-        superGrok: nil,
+        antigravity: nil,
         deepSeek: nil
     )
 
@@ -180,7 +180,7 @@ struct DesktopStatusSnapshot: Codable, Equatable {
         github: DesktopGitHubSnapshot? = nil,
         mail: DesktopMailSnapshot? = nil,
         codex: DesktopQuotaSnapshot?,
-        superGrok: DesktopQuotaSnapshot?,
+        antigravity: DesktopQuotaSnapshot?,
         deepSeek: DesktopBalanceSnapshot?
     ) {
         self.schemaVersion = schemaVersion
@@ -190,16 +190,21 @@ struct DesktopStatusSnapshot: Codable, Equatable {
         self.github = github
         self.mail = mail
         self.codex = codex
-        self.superGrok = superGrok
+        self.antigravity = antigravity
         self.deepSeek = deepSeek
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, sender, sentAt, weather, github, mail, codex, superGrok, deepSeek
+        case schemaVersion, sender, sentAt, weather, github, mail, codex, antigravity, deepSeek
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case superGrok
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let legacyContainer = try decoder.container(keyedBy: LegacyCodingKeys.self)
         schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? Self.currentSchemaVersion
         sender = try container.decodeIfPresent(String.self, forKey: .sender) ?? ""
         sentAt = try container.decodeIfPresent(String.self, forKey: .sentAt) ?? ""
@@ -207,7 +212,8 @@ struct DesktopStatusSnapshot: Codable, Equatable {
         github = try container.decodeIfPresent(DesktopGitHubSnapshot.self, forKey: .github)
         mail = try container.decodeIfPresent(DesktopMailSnapshot.self, forKey: .mail)
         codex = try container.decodeIfPresent(DesktopQuotaSnapshot.self, forKey: .codex)
-        superGrok = try container.decodeIfPresent(DesktopQuotaSnapshot.self, forKey: .superGrok)
+        antigravity = try container.decodeIfPresent(DesktopQuotaSnapshot.self, forKey: .antigravity)
+            ?? legacyContainer.decodeIfPresent(DesktopQuotaSnapshot.self, forKey: .superGrok)
         deepSeek = try container.decodeIfPresent(DesktopBalanceSnapshot.self, forKey: .deepSeek)
     }
 
@@ -217,7 +223,7 @@ struct DesktopStatusSnapshot: Codable, Equatable {
             || github?.hasContent == true
             || mail != nil
             || codex != nil
-            || superGrok != nil
+            || antigravity != nil
             || deepSeek != nil
     }
 
@@ -238,7 +244,7 @@ struct DesktopStatusSnapshot: Codable, Equatable {
                 github: DesktopGitHubSnapshot.preferred(incoming.github, existing: existing.github),
                 mail: DesktopMailSnapshot.preferred(incoming.mail, existing: existing.mail),
                 codex: incoming.codex ?? existing.codex,
-                superGrok: incoming.superGrok ?? existing.superGrok,
+                antigravity: incoming.antigravity ?? existing.antigravity,
                 deepSeek: incoming.deepSeek ?? existing.deepSeek
             )
         }

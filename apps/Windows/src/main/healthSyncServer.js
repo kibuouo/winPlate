@@ -171,7 +171,7 @@ function normalizeDesktopStatusSnapshot(input) {
     github,
     mail,
     codex: normalizeQuota(input.codex, "codex"),
-    superGrok: normalizeQuota(input.superGrok, "superGrok"),
+    antigravity: normalizeQuota(input.antigravity ?? input.superGrok, "antigravity"),
     deepSeek
   };
 }
@@ -242,7 +242,7 @@ function mergeDesktopStatusSnapshot(incoming, existing) {
     github: hasDesktopGitHub(incoming.github) ? incoming.github : existing.github,
     mail: preferDesktopMail(incoming.mail, existing.mail),
     codex: incoming.codex || existing.codex,
-    superGrok: incoming.superGrok || existing.superGrok,
+    antigravity: incoming.antigravity || existing.antigravity,
     deepSeek: incoming.deepSeek || existing.deepSeek
   };
 }

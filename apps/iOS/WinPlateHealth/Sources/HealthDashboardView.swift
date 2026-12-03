@@ -111,10 +111,10 @@ struct HealthDashboardView: View {
                         tint: .blue
                     )
                     DesktopQuotaCard(
-                        title: "Grok",
-                        value: quotaText(healthStore.desktopStatus.superGrok?.remainingPct),
-                        detail: healthStore.desktopStatus.superGrok?.resetText ?? "额度",
-                        tint: .orange
+                        title: "Antigravity",
+                        value: quotaText(healthStore.desktopStatus.antigravity?.remainingPct),
+                        detail: healthStore.desktopStatus.antigravity?.resetText ?? "额度",
+                        tint: .green
                     )
                     DesktopQuotaCard(
                         title: "DeepSeek",

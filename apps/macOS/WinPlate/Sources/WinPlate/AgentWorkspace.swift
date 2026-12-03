@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Sidebar workspace: ChatGPT (Codex remaining), DeepSeek balance, SuperGrok remaining (inverted from used).
+/// Sidebar workspace: ChatGPT (Codex remaining), DeepSeek balance, Antigravity remaining.
 struct AgentWorkspace: View {
     @EnvironmentObject private var state: AppState
 
@@ -10,15 +10,15 @@ struct AgentWorkspace: View {
             VStack(alignment: .leading, spacing: 20) {
                 PageHeader(
                     title: "Agent",
-                    subtitle: "ChatGPT、DeepSeek、SuperGrok 的用量与额度（统一展示剩余）"
+                    subtitle: "ChatGPT、DeepSeek、Antigravity 的用量与额度（统一展示剩余）"
                 ) {
                     NativeRefreshButton(title: "刷新用量", isRefreshing: state.isRefreshing) {
                         state.refresh(force: true)
                     }
                 }
 
-                // Featured quota cards (full width + token trends): ChatGPT then SuperGrok.
-                ForEach(agentItems.filter { $0.id == "chatgpt" || $0.id == "supergrok" }) { item in
+                // Featured quota cards (full width + token trends): ChatGPT then Antigravity.
+                ForEach(agentItems.filter { $0.id == "chatgpt" || $0.id == "antigravity" }) { item in
                     AgentQuotaCard(item: item)
                 }
 
@@ -29,12 +29,12 @@ struct AgentWorkspace: View {
                     ],
                     spacing: 16
                 ) {
-                    ForEach(agentItems.filter { $0.id != "chatgpt" && $0.id != "supergrok" }) { item in
+                    ForEach(agentItems.filter { $0.id != "chatgpt" && $0.id != "antigravity" }) { item in
                         AgentQuotaCard(item: item)
                     }
                 }
 
-                if let error = [state.codexError, state.deepSeekError, state.superGrokError]
+                if let error = [state.codexError, state.deepSeekError, state.antigravityError]
                     .compactMap({ $0 })
                     .first(where: { !$0.isEmpty })
                 {
@@ -64,9 +64,9 @@ struct AgentWorkspace: View {
             deepSeek: state.deepSeek,
             deepSeekError: state.deepSeekError,
             deepSeekUpdatedAt: state.deepSeekUpdatedAt,
-            superGrok: state.superGrok,
-            superGrokError: state.superGrokError,
-            superGrokTokenUsage: state.superGrokTokenUsage,
+            antigravity: state.antigravity,
+            antigravityError: state.antigravityError,
+            antigravityTokenUsage: state.antigravityTokenUsage,
             relativeTime: relativeTime
         )
     }
@@ -80,7 +80,7 @@ struct AgentWorkspace: View {
 
 // MARK: - Models
 
-/// Pure assembly for agent quota rows (remaining polarity for ChatGPT / SuperGrok).
+/// Pure assembly for agent quota rows (remaining polarity for ChatGPT / Antigravity).
 struct AgentUsageItem: Identifiable, Equatable {
     enum Polarity: String, Equatable {
         case remaining
@@ -123,9 +123,9 @@ struct AgentUsageItem: Identifiable, Equatable {
         deepSeek: UsageSnapshot,
         deepSeekError: String?,
         deepSeekUpdatedAt: Date?,
-        superGrok: UsageSnapshot,
-        superGrokError: String?,
-        superGrokTokenUsage: CodexTokenUsage = .unavailable,
+        antigravity: UsageSnapshot,
+        antigravityError: String?,
+        antigravityTokenUsage: CodexTokenUsage = .unavailable,
         relativeTime: (Date) -> String
     ) -> [AgentUsageItem] {
         // Codex Plus currently exposes a single weekly (7d) window; 5h is gone.
@@ -148,14 +148,18 @@ struct AgentUsageItem: Identifiable, Equatable {
             deepSecondary += " · \(deepSeekError)"
         }
 
-        let grokRemaining = superGrok.remainingPct
-        let grokPrimary = grokRemaining.map { "\(Int($0.rounded()))%" } ?? "--%"
-        var grokSecondary = "剩余"
-        if let reset = superGrok.resetText, !reset.isEmpty {
-            grokSecondary += " · 重置 \(reset)"
+        let agySeven = antigravity.sevenDay
+        let agyRemaining = agySeven?.remainingPct ?? antigravity.remainingPct
+        let agyPrimary = agyRemaining.map { "\(Int($0.rounded()))%" } ?? "--%"
+        var agySecondaryParts: [String] = ["7d 剩余"]
+        if let reset = agySeven?.resetText ?? antigravity.resetText, !reset.isEmpty {
+            agySecondaryParts.append("重置 \(reset)")
         }
-        if let superGrokError, (!superGrok.isAvailable || superGrok.isCached) {
-            grokSecondary += " · \(superGrokError)"
+        if let fiveHour = antigravity.fiveHour?.remainingPct {
+            agySecondaryParts.append("5h \(Int(fiveHour.rounded()))%")
+        }
+        if let antigravityError, (!antigravity.isAvailable || antigravity.isCached) {
+            agySecondaryParts.append(antigravityError)
         }
 
         return [
@@ -190,19 +194,19 @@ struct AgentUsageItem: Identifiable, Equatable {
                 tokenUsage: .unavailable
             ),
             AgentUsageItem(
-                id: "supergrok",
-                name: "SuperGrok",
-                symbol: "bolt.fill",
-                brandIconName: "grok-icon",
-                via: "via Grok CLI",
-                statusKind: statusKind(superGrok),
-                statusText: statusText(superGrok),
-                primary: grokPrimary,
-                secondary: grokSecondary,
-                progress: grokRemaining,
+                id: "antigravity",
+                name: "Antigravity",
+                symbol: "arrow.up.circle.fill",
+                brandIconName: nil,
+                via: "via Antigravity CLI",
+                statusKind: statusKind(antigravity),
+                statusText: statusText(antigravity),
+                primary: agyPrimary,
+                secondary: agySecondaryParts.joined(separator: " · "),
+                progress: agyRemaining,
                 polarity: .remaining,
-                tint: .orange,
-                tokenUsage: superGrokTokenUsage
+                tint: .green,
+                tokenUsage: antigravityTokenUsage
             ),
         ]
     }
@@ -293,7 +297,7 @@ private struct AgentBrandIconView: View {
                 .aspectRatio(contentMode: .fit)
                 .frame(width: glyphSize, height: glyphSize)
         } else {
-            // Monochrome marks (Grok) follow label color in light/dark mode.
+            // Monochrome marks follow label color in light/dark mode.
             Image(nsImage: templateImage(from: brand))
                 .renderingMode(.template)
                 .resizable()
@@ -358,7 +362,7 @@ private struct AgentQuotaCard: View {
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if item.id == "chatgpt" || item.id == "supergrok" {
+            if item.id == "chatgpt" || item.id == "antigravity" {
                 AgentTokenUsageCharts(
                     usage: item.tokenUsage,
                     tint: item.tint,
@@ -371,7 +375,7 @@ private struct AgentQuotaCard: View {
         .padding(18)
         .frame(
             maxWidth: .infinity,
-            minHeight: (item.id == "chatgpt" || item.id == "supergrok") ? 390 : 200,
+            minHeight: (item.id == "chatgpt" || item.id == "antigravity") ? 390 : 200,
             alignment: .topLeading
         )
         .background {

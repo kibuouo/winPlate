@@ -4,7 +4,7 @@ WinPlate is a local-first status workspace. Each platform keeps its own UI
 and lifecycle, while product rules live in shared packages and I/O goes
 through one loopback-only local API.
 
-The desktop clients surface GitHub activity, Codex / ChatGPT / Grok usage,
+The desktop clients surface GitHub activity, Codex / ChatGPT / Antigravity usage,
 DeepSeek balance, QQ Mail, QWeather, a unified notification center, and a
 HealthKit snapshot from the iPhone companion. WinPlate is not a hosted
 product: credentials stay in privileged local processes, and the API binds
@@ -30,7 +30,7 @@ back to the iPhone.
 | ID | Surface | Source |
 | --- | --- | --- |
 | `github` | Dashboard, detail, capsule | GitHub profile, contribution calendar, and activity |
-| `codex` | Dashboard, detail, capsule | Local Codex / ChatGPT / Grok usage plus optional DeepSeek balance |
+| `codex` | Dashboard, detail, capsule | Local Codex / ChatGPT / Antigravity usage plus optional DeepSeek balance |
 | `mail` | Detail | QQ Mail IMAP over TLS (authorization code, not the account password) |
 | `notifications` | Detail, capsule | Mail, weather alerts, Codex/ChatGPT, GitHub, and system imports through one notification manager |
 | `heart` | Dashboard, detail, capsule | Current HealthKit overview from iPhone; Windows also keeps a 7-day de-duplicated heart-rate trend |

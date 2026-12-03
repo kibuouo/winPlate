@@ -590,78 +590,61 @@ final class MenuBarTemperatureFormatterTests: XCTestCase {
         XCTAssertEqual(fallback.displaySeverity, "danger")
     }
 
-    func testGrokBillingInvertsUsedPercentToRemaining() {
+    func testAntigravityUsageParsesGeminiWeeklyAndFiveHour() {
+        let now = ISO8601DateFormatter().date(from: "2026-12-03T11:30:00Z")!
         let payload = """
         {
-          "config": {
-            "creditUsagePercent": 30,
-            "billingPeriodEnd": "2099-01-01T00:00:00Z"
+          "status": "SUCCESS",
+          "command": {
+            "name": "usage",
+            "data": {
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    { "id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.9438, "reset_time": "2026-12-08T14:48:13Z" },
+                    { "id": "gemini-5h", "window": "5h", "remaining_fraction": 0.9571, "reset_time": "2026-12-03T16:04:19Z" }
+                  ]
+                },
+                {
+                  "name": "Claude and GPT models",
+                  "buckets": [
+                    { "id": "3p-weekly", "window": "weekly", "remaining_fraction": 0, "reset_time": "2026-12-04T08:49:16Z" },
+                    { "id": "3p-5h", "window": "5h", "disabled": true, "remaining_fraction": 1 }
+                  ]
+                }
+              ]
+            }
           }
         }
         """.data(using: .utf8)!
 
-        let usage = ProcessGrokUsageReader.parseBilling(payload)
+        let usage = ProcessAntigravityUsageReader.parseUsage(payload, now: now)
 
-        XCTAssertEqual(usage.source, "grok-cli")
+        XCTAssertEqual(usage.source, "antigravity-cli")
         XCTAssertEqual(usage.status, "Normal")
-        // Upstream 30 is used → display remaining 70 (same polarity as Codex).
-        XCTAssertEqual(usage.remainingPct, 70)
-        XCTAssertNotEqual(usage.remainingPct, 30)
+        XCTAssertEqual(usage.remainingPct, 94)
+        XCTAssertEqual(usage.resetText, "5d 3h")
+        XCTAssertEqual(usage.sevenDay?.remainingPct, 94)
+        XCTAssertEqual(usage.fiveHour?.remainingPct, 96)
     }
 
-    func testGrokBillingClampsUsedPercent() {
-        let over = ProcessGrokUsageReader.parseBilling("""
-        {"config":{"creditUsagePercent":150}}
-        """.data(using: .utf8)!)
-        let under = ProcessGrokUsageReader.parseBilling("""
-        {"config":{"creditUsagePercent":-5}}
-        """.data(using: .utf8)!)
-
-        XCTAssertEqual(over.remainingPct, 0)
-        XCTAssertEqual(under.remainingPct, 100)
-    }
-
-    func testGrokBillingTreatsFreshPeriodWithoutUsageAsZeroUsed() {
-        let usage = ProcessGrokUsageReader.parseBilling("""
-        {
-          "config": {
-            "historyLen": 0,
-            "currentPeriod": {
-              "start": "2026-08-11T04:55:52.954563+00:00",
-              "end": "2099-08-18T04:55:52.954563+00:00"
-            }
-          }
-        }
-        """.data(using: .utf8)!)
-
-        XCTAssertEqual(usage.status, "Normal")
-        XCTAssertEqual(usage.remainingPct, 100)
-        XCTAssertNotNil(usage.resetText)
-    }
-
-    func testGrokBillingFallsBackToLatestCLILog() throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("winplate-grok-log-\\(UUID().uuidString)", isDirectory: true)
-        let logDirectory = root.appendingPathComponent(".grok/logs", isDirectory: true)
-        try FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-
-        let line = """
-        {"ts":"2099-08-16T00:00:00Z","msg":"billing: fetched credits config","ctx":{"config":{"historyLen":0,"currentPeriod":{"end":"2099-08-18T00:00:00Z"}},"subscriptionTier":"SuperGrok"}}
+    func testAntigravityUsageParsesTSVFallback() {
+        let now = ISO8601DateFormatter().date(from: "2026-12-03T11:30:00Z")!
+        let text = """
+        Gemini Models\tWeekly Limit Remaining\t94%\t2026-12-08T14:48:13Z
+        Gemini Models\tFive Hour Limit Remaining\t96%\t2026-12-03T16:04:19Z
+        Claude and GPT models\tFive Hour Limit Remaining\tdisabled\t
         """
-        try line.data(using: .utf8)!.write(to: logDirectory.appendingPathComponent("unified.jsonl"))
 
-        let usage = ProcessGrokUsageReader.readUsageFromGrokLogs(
-            home: root,
-            now: Date(timeIntervalSince1970: 4_084_560_000)
-        )
+        let usage = ProcessAntigravityUsageReader.parseUsageText(text, now: now)
 
-        XCTAssertEqual(usage?.status, "Normal")
-        XCTAssertEqual(usage?.remainingPct, 100)
-        XCTAssertEqual(usage?.source, "grok-cli-log")
+        XCTAssertEqual(usage.status, "Normal")
+        XCTAssertEqual(usage.remainingPct, 94)
+        XCTAssertEqual(usage.fiveHour?.remainingPct, 96)
     }
 
-    func testAgentUsageItemsMapChatGPTFromCodexAndSuperGrokRemaining() {
+    func testAgentUsageItemsMapChatGPTFromCodexAndAntigravityRemaining() {
         let codex = UsageSnapshot(
             source: "codex-app-server",
             status: "Normal",
@@ -681,16 +664,19 @@ final class MenuBarTemperatureFormatterTests: XCTestCase {
             windows: nil,
             balances: [Balance(currency: "CNY", totalBalance: "12.34")]
         )
-        let superGrok = UsageSnapshot(
-            source: "grok-cli",
+        let antigravity = UsageSnapshot(
+            source: "antigravity-cli",
             status: "Normal",
-            remainingPct: 41,
-            resetText: "1d 2h",
-            windows: nil,
+            remainingPct: 94,
+            resetText: "5d 3h",
+            windows: UsageWindows(
+                fiveHour: UsageWindow(remainingPct: 96, resetText: "4h 35m"),
+                sevenDay: UsageWindow(remainingPct: 94, resetText: "5d 3h")
+            ),
             balances: []
         )
 
-        let grokTokens = CodexTokenUsage(
+        let agyTokens = CodexTokenUsage(
             hourly: [.init(start: Date(timeIntervalSince1970: 0), tokens: 42)],
             daily: [.init(start: Date(timeIntervalSince1970: 0), tokens: 42)],
             updatedAt: Date(),
@@ -702,13 +688,13 @@ final class MenuBarTemperatureFormatterTests: XCTestCase {
             deepSeek: deepSeek,
             deepSeekError: nil,
             deepSeekUpdatedAt: nil,
-            superGrok: superGrok,
-            superGrokError: nil,
-            superGrokTokenUsage: grokTokens,
+            antigravity: antigravity,
+            antigravityError: nil,
+            antigravityTokenUsage: agyTokens,
             relativeTime: { _ in "刚刚" }
         )
 
-        XCTAssertEqual(items.map(\.id), ["chatgpt", "deepseek", "supergrok"])
+        XCTAssertEqual(items.map(\.id), ["chatgpt", "deepseek", "antigravity"])
         XCTAssertEqual(items[0].name, "ChatGPT")
         XCTAssertEqual(items[0].statusText, "正常")
         XCTAssertEqual(items[1].statusText, "正常")
@@ -719,21 +705,21 @@ final class MenuBarTemperatureFormatterTests: XCTestCase {
         XCTAssertTrue(items[0].secondary.contains("重置 2d 4h"))
         XCTAssertFalse(items[0].secondary.contains("5h"))
         XCTAssertEqual(items[1].primary, "¥12.34")
-        XCTAssertEqual(items[2].name, "SuperGrok")
-        XCTAssertEqual(items[2].primary, "41%")
+        XCTAssertEqual(items[2].name, "Antigravity")
+        XCTAssertEqual(items[2].primary, "94%")
         XCTAssertEqual(items[2].polarity, .remaining)
-        XCTAssertTrue(items[2].secondary.contains("重置 1d 2h"))
-        XCTAssertFalse(items[2].secondary.contains("账期"))
+        XCTAssertTrue(items[2].secondary.contains("重置 5d 3h"))
+        XCTAssertTrue(items[2].secondary.contains("5h 96%"))
         XCTAssertTrue(items[2].tokenUsage.isAvailable)
         XCTAssertEqual(items[2].tokenUsage.totalTokens, 42)
     }
 
     func testUsageSnapshotMarksRetainedValuesAsCache() {
         let live = UsageSnapshot(
-            source: "grok-cli",
+            source: "antigravity-cli",
             status: "Normal",
-            remainingPct: 41,
-            resetText: "1d 2h",
+            remainingPct: 94,
+            resetText: "5d 3h",
             windows: nil,
             balances: []
         )
@@ -741,9 +727,9 @@ final class MenuBarTemperatureFormatterTests: XCTestCase {
         let cached = live.markingCached()
 
         XCTAssertEqual(cached.status, "Cached")
-        XCTAssertEqual(cached.source, "grok-cli-cache")
-        XCTAssertEqual(cached.remainingPct, 41)
-        XCTAssertEqual(cached.resetText, "1d 2h")
+        XCTAssertEqual(cached.source, "antigravity-cli-cache")
+        XCTAssertEqual(cached.remainingPct, 94)
+        XCTAssertEqual(cached.resetText, "5d 3h")
         XCTAssertTrue(cached.isCached)
         XCTAssertTrue(cached.isAvailable)
         XCTAssertEqual(menuBarStatus(live.status), "正常")
@@ -782,12 +768,12 @@ final class MenuBarTemperatureFormatterTests: XCTestCase {
         XCTAssertTrue(weather.isCached)
     }
 
-    func testAgentUsageItemsExposeCachedGrokQuota() {
-        let cachedGrok = UsageSnapshot(
-            source: "grok-cli-cache",
+    func testAgentUsageItemsExposeCachedAntigravityQuota() {
+        let cachedAgy = UsageSnapshot(
+            source: "antigravity-cli-cache",
             status: "Cached",
-            remainingPct: 41,
-            resetText: "1d 2h",
+            remainingPct: 94,
+            resetText: "5d 3h",
             windows: nil,
             balances: []
         )
@@ -797,16 +783,16 @@ final class MenuBarTemperatureFormatterTests: XCTestCase {
             deepSeek: .unavailable(source: "deepseek-api"),
             deepSeekError: nil,
             deepSeekUpdatedAt: nil,
-            superGrok: cachedGrok,
-            superGrokError: "SuperGrok 用量暂时不可用",
+            antigravity: cachedAgy,
+            antigravityError: "Antigravity 用量暂时不可用",
             relativeTime: { _ in "刚刚" }
         )
-        let grok = items.first { $0.id == "supergrok" }
+        let agy = items.first { $0.id == "antigravity" }
 
-        XCTAssertEqual(grok?.statusKind, .warn)
-        XCTAssertEqual(grok?.statusText, "缓存")
-        XCTAssertEqual(grok?.primary, "41%")
-        XCTAssertTrue(grok?.secondary.contains("暂时不可用") == true)
+        XCTAssertEqual(agy?.statusKind, .warn)
+        XCTAssertEqual(agy?.statusText, "缓存")
+        XCTAssertEqual(agy?.primary, "94%")
+        XCTAssertTrue(agy?.secondary.contains("暂时不可用") == true)
     }
 
     func testCodexRateLimitsParserMapsPrimaryWeeklyWindowToSevenDay() {

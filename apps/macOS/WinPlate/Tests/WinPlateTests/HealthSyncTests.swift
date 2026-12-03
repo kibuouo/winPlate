@@ -109,7 +109,7 @@ final class HealthSyncTests: XCTestCase {
             ),
             mail: DesktopMailSnapshot(status: "live", unreadCount: 4),
             codex: DesktopQuotaSnapshot(status: "Normal", remainingPct: 84, resetText: "6d 20h"),
-            superGrok: DesktopQuotaSnapshot(status: "Unavailable", remainingPct: nil, resetText: nil),
+            antigravity: DesktopQuotaSnapshot(status: "Unavailable", remainingPct: nil, resetText: nil),
             deepSeek: DesktopBalanceSnapshot(status: "Normal", currency: "CNY", balance: "12.34")
         )
         let payload = HealthSyncPayload(
@@ -161,7 +161,7 @@ final class HealthSyncTests: XCTestCase {
             ),
             mail: DesktopMailSnapshot(status: "live", unreadCount: 4),
             codex: DesktopQuotaSnapshot(status: "Normal", remainingPct: 84, resetText: "6d 20h"),
-            superGrok: DesktopQuotaSnapshot(status: "Unavailable", remainingPct: nil, resetText: nil),
+            antigravity: DesktopQuotaSnapshot(status: "Unavailable", remainingPct: nil, resetText: nil),
             deepSeek: DesktopBalanceSnapshot(status: "Normal", currency: "CNY", balance: "12.34")
         )
         let incoming = DesktopStatusSnapshot(
@@ -179,7 +179,7 @@ final class HealthSyncTests: XCTestCase {
             github: nil,
             mail: DesktopMailSnapshot(status: "unavailable", unreadCount: 0),
             codex: DesktopQuotaSnapshot(status: "Normal", remainingPct: 80, resetText: "6d 19h"),
-            superGrok: DesktopQuotaSnapshot(status: "Normal", remainingPct: 55, resetText: "4d"),
+            antigravity: DesktopQuotaSnapshot(status: "Normal", remainingPct: 94, resetText: "5d 3h"),
             deepSeek: DesktopBalanceSnapshot(status: "Normal", currency: "CNY", balance: "11.00")
         )
 
@@ -190,7 +190,7 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertEqual(merged.mail?.status, "live")
         XCTAssertEqual(merged.mail?.unreadCount, 4)
         XCTAssertEqual(merged.codex?.remainingPct, 80)
-        XCTAssertEqual(merged.superGrok?.remainingPct, 55)
+        XCTAssertEqual(merged.antigravity?.remainingPct, 94)
         XCTAssertEqual(merged.deepSeek?.balance, "11.00")
         XCTAssertEqual(merged.weather?.condition, "多云")
     }

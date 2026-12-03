@@ -45,10 +45,15 @@ function Build-EmbeddedPythonRuntime {
     Copy-Item -LiteralPath (Join-Path $pythonHome "pythonw.exe") -Destination $pythonOutput
     Copy-Item -Path (Join-Path $pythonHome "*.dll") -Destination $pythonOutput
     Copy-Item -LiteralPath (Join-Path $pythonHome "DLLs") -Destination $pythonOutput -Recurse
-    Copy-Item -LiteralPath (Join-Path $pythonHome "Lib") -Destination $pythonOutput -Recurse
-    $sitePackagesOutput = Join-Path $pythonOutput "Lib\site-packages"
+    $libOutput = Join-Path $pythonOutput "Lib"
+    New-Item -ItemType Directory -Force -Path $libOutput | Out-Null
+    Get-ChildItem -LiteralPath (Join-Path $pythonHome "Lib") -Force |
+        Where-Object { $_.Name -notin @("site-packages", "test") } |
+        Copy-Item -Destination $libOutput -Recurse -Force
+    $sitePackagesOutput = Join-Path $libOutput "site-packages"
     New-Item -ItemType Directory -Force -Path $sitePackagesOutput | Out-Null
     Get-ChildItem -LiteralPath (Join-Path $venvRoot "Lib\site-packages") -Force |
+        Where-Object { $_.Name -notlike "PyInstaller*" -and $_.Name -notlike "pyinstaller*" } |
         Copy-Item -Destination $sitePackagesOutput -Recurse -Force
 
     Write-Host "Embedded Python runtime prepared at $pythonOutput"

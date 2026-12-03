@@ -19,9 +19,9 @@ function renderer(input) {
   window.WinPlateSmartNotificationIcons = { renderSmartNotificationIcon: () => "" };
   const context = {
     window, document: window.document, appRoot: window.document.querySelector("#app"),
-    statusData: { codex: structuredClone(input), weather: {}, heart: {}, github: {}, supergrok: {} },
-    mockStatus: { weather: {}, heart: {}, supergrok: {} }, floatingDocked: false, floatingPinned: false,
-    networkSpeed: {}, sidebarCodexIcon: "", openaiBrandIcon: "", grokBrandIcon: "",
+    statusData: { codex: structuredClone(input), weather: {}, heart: {}, github: {}, antigravity: {} },
+    mockStatus: { weather: {}, heart: {}, antigravity: {} }, floatingDocked: false, floatingPinned: false,
+    networkSpeed: {}, sidebarCodexIcon: "", openaiBrandIcon: "", antigravityBrandIcon: "",
     healthMetric: () => "--", weatherIconMarkup: () => "", avatarMarkup: () => "",
     dockedWeatherAlertState: () => null, dockedUnreadMailCount: () => 0,
     notificationStrip: () => "", networkSpeedMarkup: () => "",

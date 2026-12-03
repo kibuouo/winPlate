@@ -467,7 +467,7 @@ html[data-theme="light"] .github-icon-light-mode { opacity: 1; }
   vertical-align: middle;
 }
 .agent-brand-icon-openai,
-.agent-brand-icon-grok {
+.agent-brand-icon-antigravity {
   background: currentColor;
   -webkit-mask-position: center;
   -webkit-mask-repeat: no-repeat;
@@ -480,9 +480,9 @@ html[data-theme="light"] .github-icon-light-mode { opacity: 1; }
   -webkit-mask-image: url("../../assets/openai-icon.svg");
   mask-image: url("../../assets/openai-icon.svg");
 }
-.agent-brand-icon-grok {
-  -webkit-mask-image: url("../../assets/grok-icon.svg");
-  mask-image: url("../../assets/grok-icon.svg");
+.agent-brand-icon-antigravity {
+  -webkit-mask-image: url("../../assets/antigravity-icon.svg");
+  mask-image: url("../../assets/antigravity-icon.svg");
 }
 .agent-brand-icon-img,
 .agent-brand-icon-deepseek {

@@ -133,7 +133,7 @@ test("normalizes and stores desktop status without sensitive configuration", () 
     },
     mail: { status: "live", unreadCount: 4 },
     codex: { status: "Normal", remainingPct: 84, resetText: "6d 20h" },
-    superGrok: { status: "Unavailable", remainingPct: null, resetText: null },
+    antigravity: { status: "Unavailable", remainingPct: null, resetText: null },
     deepSeek: { status: "Normal", currency: "CNY", balance: "12.34" }
   });
 
@@ -169,7 +169,7 @@ test("normalizes and stores desktop status without sensitive configuration", () 
     github: { status: "Unavailable", username: "", name: "", profileUrl: "", contributions30d: [] },
     mail: { status: "unavailable", unreadCount: 0 },
     codex: { status: "Normal", remainingPct: 80, resetText: "6d 19h" },
-    superGrok: { status: "Normal", remainingPct: 55, resetText: "4d" },
+    antigravity: { status: "Normal", remainingPct: 94, resetText: "5d 3h" },
     deepSeek: snapshot.deepSeek
   });
   service.setDesktopStatusSnapshot(incomplete);
@@ -179,7 +179,7 @@ test("normalizes and stores desktop status without sensitive configuration", () 
   assert.equal(merged.mail.status, "live");
   assert.equal(merged.mail.unreadCount, 4);
   assert.equal(merged.codex.remainingPct, 80);
-  assert.equal(merged.superGrok.remainingPct, 55);
+  assert.equal(merged.antigravity.remainingPct, 94);
 });
 
 test("accepts authenticated health snapshots and rejects invalid tokens", async () => {
