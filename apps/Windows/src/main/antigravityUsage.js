@@ -45,14 +45,14 @@ function envValue(environment, name) {
   return key ? environment[key] : undefined;
 }
 
-function existingExecutableOnPath(pathValue, names, fileSystem = fs) {
+function existingExecutableOnPath(pathValue, names, fileSystem = fs, pathImpl = path) {
   const dirs = String(pathValue || "")
-    .split(path.delimiter)
+    .split(pathImpl.delimiter)
     .map((directory) => directory.trim())
     .filter(Boolean);
   for (const directory of dirs) {
     for (const name of names) {
-      const candidate = path.join(directory, name);
+      const candidate = pathImpl.join(directory, name);
       try {
         if (fileSystem.statSync(candidate).isFile()) return candidate;
       } catch {}
@@ -67,23 +67,24 @@ function resolveAntigravityBinaryCandidates({
   localAppData = envValue(process.env, "LOCALAPPDATA"),
   environment = process.env
 } = {}) {
+  const pathImpl = platform === "win32" ? path.win32 : path.posix;
   const configured = String(envValue(environment, "AGY_CLI_PATH") || "").trim();
   const candidates = [];
   if (configured) candidates.push(configured);
 
   if (platform === "win32") {
     if (localAppData) {
-      candidates.push(path.join(localAppData, "agy", "bin", "agy.exe"));
+      candidates.push(pathImpl.join(localAppData, "agy", "bin", "agy.exe"));
     }
     if (homeDir) {
       candidates.push(
-        path.join(homeDir, "AppData", "Local", "agy", "bin", "agy.exe"),
-        path.join(homeDir, ".local", "bin", "agy.exe")
+        pathImpl.join(homeDir, "AppData", "Local", "agy", "bin", "agy.exe"),
+        pathImpl.join(homeDir, ".local", "bin", "agy.exe")
       );
     }
   } else {
     if (homeDir) {
-      candidates.push(path.join(homeDir, ".local", "bin", "agy"));
+      candidates.push(pathImpl.join(homeDir, ".local", "bin", "agy"));
     }
     candidates.push("/opt/homebrew/bin/agy", "/usr/local/bin/agy");
   }
@@ -97,6 +98,7 @@ function resolveAntigravityLaunch({
   environment = process.env,
   fileSystem = fs
 } = {}) {
+  const pathImpl = platform === "win32" ? path.win32 : path.posix;
   const configured = String(envValue(environment, "AGY_CLI_PATH") || "").trim();
   if (configured) {
     try {
@@ -107,7 +109,7 @@ function resolveAntigravityLaunch({
   }
 
   const pathNames = platform === "win32" ? ["agy.exe", "agy.cmd"] : ["agy"];
-  const onPath = existingExecutableOnPath(envValue(environment, "PATH"), pathNames, fileSystem);
+  const onPath = existingExecutableOnPath(envValue(environment, "PATH"), pathNames, fileSystem, pathImpl);
   if (onPath) {
     return { command: onPath, args: [], shell: false };
   }
