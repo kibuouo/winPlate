@@ -18,17 +18,61 @@ const MAX_BODY_BYTES = 64 * 1024;
 const STALE_AFTER_MS = 2 * 60 * 1000;
 const HEART_RATE_HISTORY_FILE_NAME = "health-heart-rate-history.json";
 
-function getLanIPv4Addresses(networkInterfaces = os.networkInterfaces()) {
-  const addresses = [];
-  for (const entries of Object.values(networkInterfaces || {})) {
-    for (const entry of entries || []) {
-      const family = typeof entry.family === "string" ? entry.family : Number(entry.family) === 4 ? "IPv4" : "";
-      if (family === "IPv4" && !entry.internal && entry.address && !addresses.includes(entry.address)) {
-        addresses.push(entry.address);
-      }
+const VIRTUAL_INTERFACE_PATTERN = /(?:mihomo|clash|sing-?box|v2ray|tun\b|tap\b|utun|wintun|tailscale|wireguard|zerotier|vethernet|hyper-v|wsl|docker|vmware|virtualbox|vbox|loopback)/i;
+
+function isLinkLocalIPv4(address) {
+  return /^169\.254\./.test(address);
+}
+
+function isBenchmarkOrProxyFakeIPv4(address) {
+  return /^198\.(?:18|19)\./.test(address);
+}
+
+function isCgnatIPv4(address) {
+  const match = /^100\.(\d{1,3})\./.exec(address);
+  if (!match) return false;
+  const second = Number(match[1]);
+  return second >= 64 && second <= 127;
+}
+
+function lanAddressPriority(interfaceName, address) {
+  let subnetScore = 3;
+  if (/^192\.168\./.test(address)) {
+    subnetScore = 0;
+  } else if (/^10\./.test(address)) {
+    subnetScore = 1;
+  } else {
+    const match172 = /^172\.(\d{1,3})\./.exec(address);
+    if (match172 && Number(match172[1]) >= 16 && Number(match172[1]) <= 31) {
+      subnetScore = 2;
     }
   }
-  return addresses;
+
+  const isVirtual = VIRTUAL_INTERFACE_PATTERN.test(String(interfaceName || ""))
+    || isBenchmarkOrProxyFakeIPv4(address)
+    || isCgnatIPv4(address);
+  return isVirtual ? subnetScore + 10 : subnetScore;
+}
+
+function getLanIPv4Addresses(networkInterfaces = os.networkInterfaces()) {
+  const seen = new Set();
+  const candidates = [];
+  let index = 0;
+  for (const [interfaceName, entries] of Object.entries(networkInterfaces || {})) {
+    for (const entry of entries || []) {
+      const family = typeof entry.family === "string" ? entry.family : Number(entry.family) === 4 ? "IPv4" : "";
+      if (family !== "IPv4" || entry.internal || !entry.address) continue;
+      if (isLinkLocalIPv4(entry.address) || seen.has(entry.address)) continue;
+      seen.add(entry.address);
+      candidates.push({
+        address: entry.address,
+        priority: lanAddressPriority(interfaceName, entry.address),
+        index: index++
+      });
+    }
+  }
+  candidates.sort((left, right) => (left.priority - right.priority) || (left.index - right.index));
+  return candidates.map((item) => item.address);
 }
 
 function parseDate(value, fieldName, options) {

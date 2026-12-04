@@ -91,16 +91,20 @@ test("normalizes schema 2 snapshot identity and per-metric timestamps", () => {
   assert.match(payload.heartRateSampleAt, /^\d{4}-\d{2}-\d{2}T/);
 });
 
-test("filters internal and duplicate IPv4 addresses", () => {
+test("filters internal, link-local, and duplicate IPv4 addresses and prioritizes LAN over TUN/VPN adapters", () => {
   assert.deepEqual(
     getLanIPv4Addresses({
+      Mihomo: [{ address: "198.18.0.1", family: "IPv4", internal: false }],
+      "vEthernet (WSL)": [{ address: "172.24.80.1", family: "IPv4", internal: false }],
+      Tailscale: [{ address: "100.88.1.2", family: "IPv4", internal: false }],
+      APIPA: [{ address: "169.254.10.20", family: "IPv4", internal: false }],
       WiFi: [
         { address: "192.168.1.20", family: "IPv4", internal: false },
         { address: "192.168.1.20", family: 4, internal: false }
       ],
       Loopback: [{ address: "127.0.0.1", family: "IPv4", internal: true }]
     }),
-    ["192.168.1.20"]
+    ["192.168.1.20", "172.24.80.1", "198.18.0.1", "100.88.1.2"]
   );
 });
 
