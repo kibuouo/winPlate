@@ -93,6 +93,20 @@ html[data-theme="light"] .status-capsule {
   align-items: flex-start;
 }
 
+.floating-body-docked .docked-capsule {
+  -webkit-app-region: no-drag;
+}
+
+[data-tauri-drag-region] {
+  touch-action: none;
+}
+
+.status-capsule img,
+.app-titlebar img {
+  -webkit-user-drag: none;
+  user-select: none;
+}
+
 .docked-capsule {
   height: 44px;
   padding: 0 12px;

@@ -10,7 +10,14 @@ backend/**/.venv/
 *.db
 out/
 dist/
+target/
 **/.build/
+apps/Windows/.build/
+apps/Windows/dist/
+apps/Windows/src-tauri/target/
+apps/Windows/src-tauri/gen/
+*.msi
+*-setup.exe
 **/.swiftpm/
 **/xcuserdata/
 apps/iOS/WinPlateHealth/build/

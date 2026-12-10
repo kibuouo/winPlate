@@ -1,90 +1,30 @@
 {
-  "name": "@winplate/windows-electron",
+  "name": "@winplate/windows",
   "productName": "WinPlate",
   "version": "0.3.0",
   "private": true,
-  "description": "The Windows-native WinPlate status center built with Electron.",
+  "description": "The Windows-native WinPlate status center built with Rust and Tauri v2.",
   "author": "kibuouo",
   "repository": {
     "type": "git",
     "url": "https://github.com/kibuouo/winPlate.git"
   },
-  "main": "src/main/main.js",
   "scripts": {
-    "start": "electron .",
-    "dev": "cross-env FORCE_COLOR=1 electron .",
-    "electron": "electron .",
-    "dist": "electron-builder --win nsis --x64 --publish never",
+    "build:web": "node scripts/build-web.mjs",
+    "start": "cargo tauri dev",
+    "dev": "cargo tauri dev",
+    "dist": "cargo tauri build --bundles nsis",
     "precheck": "npm run check:syntax",
     "check": "npm run test:unit",
-    "check:syntax": "node ../../scripts/checkJavaScriptSyntax.js src",
+    "check:syntax": "node ../../scripts/checkJavaScriptSyntax.js src && node --check scripts/build-web.mjs",
     "test": "npm run test:unit",
     "test:unit": "node --test"
   },
-  "build": {
-    "appId": "com.kiko.winplate",
-    "asar": true,
-    "artifactName": "WinPlate-Setup-${version}.${ext}",
-    "directories": {
-      "output": "dist"
-    },
-    "files": [
-      "src/**/*",
-      "!src/**/*.test.js",
-      "assets/**/*",
-      "package.json"
-    ],
-    "extraResources": [
-      {
-        "from": ".build/backend",
-        "to": "backend/bin",
-        "filter": [
-          "winplate-backend.exe"
-        ]
-      },
-      {
-        "from": ".build/python",
-        "to": "python"
-      },
-      {
-        "from": "../../backend/local-api",
-        "to": "backend/local-api"
-      },
-      {
-        "from": "../../packages/shared-types/notification-taxonomy.v1.json",
-        "to": "packages/shared-types/notification-taxonomy.v1.json"
-      }
-    ],
-    "win": {
-      "icon": "assets/icon.ico",
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        }
-      ]
-    },
-    "nsis": {
-      "oneClick": true,
-      "perMachine": false,
-      "include": "build/installer.nsh",
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "shortcutName": "WinPlate",
-      "deleteAppDataOnUninstall": false
-    }
-  },
   "dependencies": {
     "@winplate/core": "0.3.0",
-    "@winplate/icons": "0.3.0",
-    "strip-ansi": "^7.2.0"
+    "@winplate/icons": "0.3.0"
   },
   "devDependencies": {
-    "cross-env": "^10.1.0",
-    "electron": "44.11.3",
-    "electron-builder": "^26.15.3",
     "jsdom": "^30.1.2"
   }
 }

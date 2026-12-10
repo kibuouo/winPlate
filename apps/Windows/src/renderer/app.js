@@ -2448,12 +2448,67 @@ function weatherDashboardCard({ interactive = false } = {}) {
     </article>`;
 }
 
+const TAURI_DRAG_EXCLUDED_SELECTOR = [
+  ".no-drag",
+  "button",
+  "a",
+  "input",
+  "select",
+  "textarea",
+  "summary",
+  "[role='button']",
+  "[role='link']",
+  "[contenteditable='true']"
+].join(", ");
+const handledTauriDragEvents = typeof WeakSet === "function" ? new WeakSet() : null;
+
+function isTauriDragExcludedTarget(target) {
+  if (!target || typeof target.closest !== "function") return false;
+  return Boolean(target.closest(TAURI_DRAG_EXCLUDED_SELECTOR));
+}
+
+function startTauriWindowDrag() {
+  const currentWindow = window.__TAURI__?.window?.getCurrentWindow?.();
+  if (typeof currentWindow?.startDragging !== "function") return;
+  try {
+    Promise.resolve(currentWindow.startDragging()).catch(() => {});
+  } catch {
+    // Ignore drag errors outside Tauri or when dragging is unavailable.
+  }
+}
+
+function bindTauriDragRegion(element, { canDrag = () => true } = {}) {
+  if (!element || element.dataset?.tauriDragBound === "true") return;
+  if (element.dataset) element.dataset.tauriDragBound = "true";
+  element.addEventListener("pointerdown", (event) => {
+    if (event.defaultPrevented) return;
+    if (typeof event.button === "number" && event.button !== 0) return;
+    if (handledTauriDragEvents?.has(event)) return;
+    if (!canDrag()) return;
+    if (isTauriDragExcludedTarget(event.target)) return;
+    handledTauriDragEvents?.add(event);
+    startTauriWindowDrag();
+  });
+}
+
+function syncFloatingDragRegion() {
+  const shell = document.querySelector("#floating-shell");
+  const capsule = shell?.querySelector?.(".status-capsule");
+  const draggable = !floatingDocked && !floatingPinned;
+  [shell, capsule].forEach((node) => {
+    if (!node || typeof node.setAttribute !== "function") return;
+    if (draggable) node.setAttribute("data-tauri-drag-region", "");
+    else node.removeAttribute("data-tauri-drag-region");
+  });
+}
+
 function bindFloatingPinControls(pinButton) {
   if (pinButton) {
     pinButton.addEventListener("click", async (event) => {
       event.stopPropagation();
       floatingPinned = !floatingPinned;
       pinButton.classList.toggle("active", floatingPinned);
+      syncFloatingDragRegion();
       await window.winplate.setFloatingPinned(floatingPinned);
 
       if (floatingPinned) {
@@ -2592,8 +2647,8 @@ function renderFloating() {
   const codexQuota = codexCapsuleQuota(codex);
   document.body.className = "floating-body";
   appRoot.innerHTML = `
-    <main class="floating-shell" id="floating-shell" aria-label="WinPlate status">
-      <section class="status-capsule">
+    <main class="floating-shell" id="floating-shell"${!floatingDocked && !floatingPinned ? " data-tauri-drag-region" : ""} aria-label="WinPlate status">
+      <section class="status-capsule"${!floatingDocked && !floatingPinned ? " data-tauri-drag-region" : ""}>
         <div class="status-layout">
           <div class="status-group app-status">
             <div class="module interactive-module github-module no-drag" id="github-module" data-module-id="github" ${moduleHealthAttributes("github")} ${moduleEnabled("github") ? "" : "hidden"} role="link" tabindex="0" aria-label="Open GitHub section">
@@ -2646,6 +2701,9 @@ function renderFloating() {
   bindAvatarFallbacks(appRoot);
 
   const shell = document.querySelector("#floating-shell");
+  if (typeof bindTauriDragRegion === "function") {
+    bindTauriDragRegion(shell, { canDrag: () => !floatingDocked && !floatingPinned });
+  }
   shell.addEventListener("dblclick", () => window.winplate.showMainWindow());
   shell.addEventListener("click", (event) => {
     if (event.target === shell || event.target.classList.contains("status-capsule")) {
@@ -4827,9 +4885,9 @@ function renderMain() {
   const shellSidebarState = currentSection === "Settings" ? "settings" : sidebarCollapsed ? "collapsed" : "expanded";
   appRoot.innerHTML = `
     <div class="main-window-shell shell-sidebar-${shellSidebarState}">
-      <header class="app-titlebar">
-        <div class="titlebar-brand"><img src="../../assets/icon.png" alt=""></div>
-        <div class="titlebar-drag-region" aria-hidden="true"></div>
+      <header class="app-titlebar" data-tauri-drag-region>
+        <div class="titlebar-brand"><img src="../../assets/icon.png" alt="" draggable="false"></div>
+        <div class="titlebar-drag-region" data-tauri-drag-region aria-hidden="true"></div>
         <div class="titlebar-weather" id="titlebar-weather">${titlebarWeatherContent()}</div>
         <div class="titlebar-clock">
           <time class="system-clock" id="system-clock">
@@ -4837,7 +4895,7 @@ function renderMain() {
             <span class="system-time"></span>
           </time>
         </div>
-        <div class="window-controls">
+        <div class="window-controls no-drag">
           <button id="window-minimize" aria-label="最小化"><span></span></button>
           <button id="window-maximize" aria-label="${mainWindowMaximized ? "还原" : "最大化"}"><span class="${mainWindowMaximized ? "restore-icon" : ""}"></span></button>
           <button id="window-close" class="close" aria-label="关闭"><span></span></button>
@@ -4984,6 +5042,8 @@ function renderMain() {
   bindHealthControls();
   bindNotificationPreviewCards();
   mountWeatherEffects(appRoot);
+  bindTauriDragRegion(document.querySelector(".titlebar-drag-region"));
+  bindTauriDragRegion(document.querySelector(".app-titlebar"));
   document.querySelector("#window-minimize")?.addEventListener("click", () => window.winplate.minimizeWindow());
   document.querySelector("#sidebar-toggle")?.addEventListener("click", () => {
     sidebarCollapsed = !sidebarCollapsed;
@@ -5141,8 +5201,8 @@ function updateFloatingStatusDom(moduleIds = null) {
   const codex = statusData.codex || mockStatus.codex;
   const codexQuota = codexCapsuleQuota(codex);
   template.innerHTML = `
-    <main class="floating-shell" id="floating-shell" aria-label="WinPlate status">
-      <section class="status-capsule">
+    <main class="floating-shell" id="floating-shell"${!floatingDocked && !floatingPinned ? " data-tauri-drag-region" : ""} aria-label="WinPlate status">
+      <section class="status-capsule"${!floatingDocked && !floatingPinned ? " data-tauri-drag-region" : ""}>
         <div class="status-layout">
           <div class="status-group app-status">
             <div class="module interactive-module github-module no-drag" id="github-module" data-module-id="github" ${moduleHealthAttributes("github")} ${moduleEnabled("github") ? "" : "hidden"} role="link" tabindex="0" aria-label="Open GitHub section">
@@ -5187,6 +5247,8 @@ function updateFloatingStatusDom(moduleIds = null) {
   } else {
     syncDomNode(shell, desiredShell);
   }
+  syncFloatingDragRegion();
+  bindTauriDragRegion(shell, { canDrag: () => !floatingDocked && !floatingPinned });
   updateProgressBars(shell);
   bindAvatarFallbacks(shell);
   bindNotificationStrip();
@@ -5418,7 +5480,9 @@ function bindMailControls() {
     try {
       updateMainStatusDom();
       const refreshed = await withRendererRefreshTimeout((async () => {
-        const outline = await refreshLocalJson("/api/mail/refresh", "邮件刷新");
+        const outline = window.winplate?.refreshMailOutline
+          ? await window.winplate.refreshMailOutline()
+          : await refreshLocalJson("/api/mail/refresh", "邮件刷新");
         return { outline };
       })(), "邮件刷新");
       mailOutline = refreshed.outline;
@@ -6879,10 +6943,10 @@ if (view !== "tooltip") {
   });
 } else {
   renderTooltip();
-  window.winplate.onTooltipUpdate(renderTooltip);
+  window.winplate?.onTooltipUpdate?.(renderTooltip);
 }
 
-window.winplate.onNavigate(async (payload) => {
+window.winplate?.onNavigate?.(async (payload) => {
   const navigation = applyNavigationPayload(payload);
   if (view === "main") {
     renderMain();
@@ -6901,7 +6965,7 @@ window.winplate.onNavigate(async (payload) => {
   }
 });
 
-window.winplate.onMaximizedChange((value) => {
+window.winplate?.onMaximizedChange?.((value) => {
   mainWindowMaximized = value;
   updateMaximizeButton();
 });

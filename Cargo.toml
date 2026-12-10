@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "apps/Windows/src-tauri"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+tower = "0.5"
+reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+base64 = "0.22"
+url = "2.5"
+rand = "0.8"
+regex = "1"
+thiserror = "2"
+tracing = "0.1"
+ed25519-dalek = { version = "2.2", features = ["pem", "pkcs8"] }
+pkcs8 = { version = "0.10", features = ["pem"] }
+windows = "0.58"
+mail-parser = "1.0"
+imap = "3.0.0-alpha.15"
+rustls-connector = "0.23"
+roxmltree = "0.21"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-build = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-shell = "2"

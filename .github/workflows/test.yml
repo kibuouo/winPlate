@@ -9,9 +9,9 @@ permissions:
 
 jobs:
   windows:
-    name: Windows / pinned Node and Python toolchain
+    name: Windows / Rust, Tauri, Node, and Python toolchain
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -26,6 +26,19 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version-file: .python-version
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Tauri CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli
 
       - name: Install JavaScript dependencies
         run: npm ci
@@ -42,8 +55,15 @@ jobs:
       - name: Install backend dependencies
         run: npm run backend:install
 
-      - name: Run repository checks
+      - name: Run Rust formatting, lint, and workspace tests
+        run: npm run check:rust
+
+      - name: Run JavaScript, workspace, and backend checks
         run: npm run check
+
+      - name: Build Windows Tauri application
+        working-directory: apps/Windows/src-tauri
+        run: cargo tauri build --no-bundle
 
   macos:
     name: macOS / pinned Node and Python toolchain

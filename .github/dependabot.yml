@@ -12,11 +12,14 @@ updates:
       development-toolchain:
         dependency-type: development
         patterns:
-          - "electron"
-          - "electron-builder"
-          - "js-yaml"
-          - "plist"
-          - "@xmldom/*"
+          - "jsdom"
+
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 8
 
   - package-ecosystem: pip
     directory: "/backend/local-api"
