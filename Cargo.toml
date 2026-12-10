@@ -22,7 +22,7 @@ rand = "0.8"
 regex = "1"
 thiserror = "2"
 tracing = "0.1"
-ed25519-dalek = { version = "2.2", features = ["pem", "pkcs8"] }
+ed25519-dalek = { version = "3.0", features = ["pem", "pkcs8"] }
 pkcs8 = { version = "0.10", features = ["pem"] }
 windows = "0.58"
 mail-parser = "1.0"
