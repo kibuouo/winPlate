@@ -5935,7 +5935,7 @@ name = "winplate-local-api"
 version = "0.3.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "ed25519-dalek",
  "html-escape",
@@ -5983,7 +5983,7 @@ dependencies = [
 name = "winplate-settings"
 version = "0.3.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "rand 0.8.8",
  "serde",
  "serde_json",
