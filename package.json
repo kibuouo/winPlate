@@ -23,7 +23,7 @@
     "macos:test": "apps/macOS/WinPlate/scripts/test.sh",
     "macos:app": "apps/macOS/WinPlate/scripts/make-app.sh",
     "precheck": "npm run precheck --workspace @winplate/windows",
-    "check:rust": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace",
+    "check:rust": "npm run build:web --workspace @winplate/windows && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace",
     "check": "npm run check:frontend && npm run check:backend",
     "check:frontend": "npm run test:tooling && npm run check --workspace @winplate/windows && npm run test:layout && npm test --workspace @winplate/core --workspace @winplate/shared-types --workspace @winplate/icons",
     "check:backend": "npm run backend:test",
