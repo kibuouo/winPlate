@@ -24,7 +24,7 @@ thiserror = "2"
 tracing = "0.1"
 ed25519-dalek = { version = "2.2", features = ["pem", "pkcs8"] }
 pkcs8 = { version = "0.10", features = ["pem"] }
-windows = "0.58"
+windows = "0.62"
 mail-parser = "1.0"
 imap = "3.0.0-alpha.15"
 rustls-connector = "0.23"
