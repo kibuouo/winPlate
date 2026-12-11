@@ -1,22 +1,20 @@
 /* Main window workspace and feature styles. */
-.app-titlebar { position: relative; z-index: 30; height: 44px; display: flex; align-items: center; justify-content: space-between; color: var(--text); border-bottom: 1px solid var(--border); background: var(--main-bg); -webkit-user-select: none; user-select: none; touch-action: none; }
+.app-titlebar { position: relative; z-index: 30; height: 44px; display: flex; align-items: center; justify-content: space-between; color: var(--text); border-bottom: 1px solid var(--border); background: var(--main-bg); user-select: none; -webkit-app-region: drag; }
 .titlebar-brand { display: flex; align-items: center; padding-left: 14px; }
-.titlebar-brand img { width: 22px; height: 22px; display: block; border-radius: 6px; object-fit: cover; box-shadow: 0 6px 18px rgba(0,0,0,.14); pointer-events: none; -webkit-user-drag: none; user-select: none; }
-.titlebar-drag-region { flex: 1 1 auto; min-width: 0; height: 100%; touch-action: none; }
-[data-drag-region] { touch-action: none; }
-.no-drag { touch-action: auto; }
-.titlebar-weather { min-width: 0; height: 100%; display: flex; align-items: center; gap: 6px; padding-left: 10px; color: var(--text-soft); }
+.titlebar-brand img { width: 22px; height: 22px; display: block; border-radius: 6px; object-fit: cover; box-shadow: 0 6px 18px rgba(0,0,0,.14); }
+.titlebar-drag-region { flex: 1 1 auto; min-width: 0; }
+.titlebar-weather { min-width: 0; height: 100%; display: flex; align-items: center; gap: 6px; padding-left: 10px; color: var(--text-soft); -webkit-app-region: no-drag; }
 .titlebar-weather-icon { width: 16px; height: 16px; flex: 0 0 auto; object-fit: contain; }
 .titlebar-weather-temperature { font-size: 11px; font-weight: 700; white-space: nowrap; }
 .titlebar-weather-condition { max-width: 88px; overflow: hidden; color: var(--text-muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 html:not([data-theme="light"]) .titlebar-weather-icon { filter: brightness(0) invert(1) drop-shadow(0 3px 10px rgba(15, 23, 42, .28)); }
 html[data-theme="light"] .titlebar-weather-icon { filter: drop-shadow(0 3px 8px rgba(15, 23, 42, .16)); }
-.titlebar-clock { height: 100%; padding: 0 16px; display: flex; align-items: center; }
+.titlebar-clock { height: 100%; padding: 0 16px; display: flex; align-items: center; -webkit-app-region: no-drag; }
 .titlebar-clock .system-clock { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
 .titlebar-clock .system-date { font-size: 10px; }
 .titlebar-clock .system-time { font-size: 11px; }
-.window-controls { height: 100%; display: flex; }
-.window-controls button { position: relative; width: 46px; height: 100%; padding: 0; border: 0; color: var(--text); background: transparent; cursor: default; touch-action: manipulation; transition: background 120ms ease; }
+.window-controls { height: 100%; display: flex; -webkit-app-region: no-drag; }
+.window-controls button { position: relative; width: 46px; height: 100%; padding: 0; border: 0; color: var(--text); background: transparent; cursor: default; transition: background 120ms ease; }
 .window-controls button:hover { background: var(--surface-raised); }
 .window-controls button.close:hover { color: #fff; background: #c42b1c; }
 #window-minimize span { position: absolute; width: 10px; height: 1px; top: 22px; left: 18px; background: currentColor; }

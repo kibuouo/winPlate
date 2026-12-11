@@ -25,7 +25,7 @@ const expectedWorkspaces = [
 ];
 
 const expectedWorkspaceNames = new Map([
-  ['apps/Windows', '@winplate/windows'],
+  ['apps/Windows', '@winplate/windows-electron'],
   ['packages/core', '@winplate/core'],
   ['packages/shared-types', '@winplate/shared-types'],
   ['packages/icons', '@winplate/icons'],
@@ -73,29 +73,19 @@ test('multi-platform workspace boundaries exist', () => {
   }
 });
 
-test('Windows Tauri source and assets live inside their application workspace', () => {
-  assert.equal(fs.existsSync(path.join(repositoryRoot, 'Cargo.toml')), true);
-  assert.equal(fs.existsSync(path.join(repositoryRoot, 'apps/Windows/src-tauri/src/main.rs')), true);
-  assert.equal(fs.existsSync(path.join(repositoryRoot, 'apps/Windows/src-tauri/src/lib.rs')), true);
-  assert.equal(fs.existsSync(path.join(repositoryRoot, 'apps/Windows/src-tauri/tauri.conf.json')), true);
-  assert.equal(fs.existsSync(path.join(repositoryRoot, 'apps/Windows/src/renderer/tauri-bridge.js')), true);
-  assert.equal(fs.existsSync(path.join(repositoryRoot, 'apps/Windows/src/main')), false);
-  assert.equal(fs.existsSync(path.join(repositoryRoot, 'apps/Windows/src/preload')), false);
+test('Windows Electron source and assets live inside their application workspace', () => {
+  assert.equal(fs.existsSync(path.join(repositoryRoot, 'apps/Windows/src/main/main.js')), true);
   assert.equal(fs.existsSync(path.join(repositoryRoot, 'apps/Windows/assets/icon.ico')), true);
-  assert.equal(fs.existsSync(path.join(repositoryRoot, 'apps/Windows/assets/qweather-icons/icons')), true);
-  assert.equal(fs.existsSync(path.join(repositoryRoot, 'apps/Windows/assets/weather-scenes')), true);
 });
 
 test('platform clients cannot import each other', () => {
   const windowsRoot = path.join(repositoryRoot, 'apps/Windows');
-  const skippedDirs = new Set(['node_modules', '.build', 'dist', 'target', 'gen']);
   const sourceFiles = [];
   const collect = (directory) => {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       const target = path.join(directory, entry.name);
-      if (entry.isDirectory()) {
-        if (!skippedDirs.has(entry.name)) collect(target);
-      } else if (/\.(?:js|mjs|json|css|html|rs|toml|ps1)$/.test(entry.name) && !entry.name.endsWith(".test.js")) {
+      if (entry.isDirectory() && entry.name !== 'node_modules') collect(target);
+      else if (/\.(?:js|json|css|html)$/.test(entry.name) && !entry.name.endsWith(".test.js")) {
         sourceFiles.push(target);
       }
     }

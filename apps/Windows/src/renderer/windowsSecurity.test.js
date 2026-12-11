@@ -20,96 +20,32 @@ function sourceSection(source, startMarker, endMarker) {
   return source.slice(start, end);
 }
 
-const EXPECTED_WINPLATE_MEMBERS = [
-  "platform",
-  "showMainWindow",
-  "notifyWindowReady",
-  "getSettings",
-  "saveSettings",
-  "onSettingsUpdated",
-  "onNavigate",
-  "openGithubProfile",
-  "refreshGithub",
-  "getGithubContributions",
-  "getStatus",
-  "getHealthSyncStatus",
-  "publishDesktopStatus",
-  "getNetworkSpeed",
-  "setWeatherLocation",
-  "searchWeatherLocations",
-  "setManualWeatherLocation",
-  "refreshWeather",
-  "getWeatherSettings",
-  "saveWeatherSettings",
-  "getQWeatherUsage",
-  "getQWeatherAlerts",
-  "refreshQWeatherOfficialStats",
-  "refreshQWeatherAlerts",
-  "onStatusRefresh",
-  "onHealthSyncUpdated",
-  "getMailSettings",
-  "saveMailSettings",
-  "getMailOutline",
-  "getMailUnreadCount",
-  "refreshMailOutline",
-  "connectMail",
-  "getMailMessage",
-  "email:read-message",
-  "markAllMailRead",
-  "markMailUnread",
-  "openMail",
-  "getNotifications",
-  "getNotificationDigest",
-  "getNotificationDetail",
-  "navigateNotification",
-  "copyNotificationText",
-  "onNotificationDigestUpdated",
-  "markNotificationRead",
-  "markNotificationsRead",
-  "markAllNotificationsRead",
-  "clearNotifications",
-  "clearReadNotifications",
-  "pushTestNotification",
-  "getAppearanceSettings",
-  "saveAppearanceSettings",
-  "getCodexUsage",
-  "getCodexTokenUsage",
-  "getAntigravityUsage",
-  "getAntigravityTokenUsage",
-  "getDeepSeekSettings",
-  "saveDeepSeekSettings",
-  "getDeepSeekUsage",
-  "setWindowTheme",
-  "minimizeWindow",
-  "toggleMaximizeWindow",
-  "closeWindow",
-  "onMaximizedChange",
-  "setFloatingPinned",
-  "setFloatingPinInteractive",
-  "restoreFloatingCapsule",
-  "onFloatingDockState",
-  "showTooltip",
-  "hideTooltip",
-  "onTooltipUpdate"
-];
-
-function loadTauriBridgeFromScript() {
-  const { createTauriBridge } = require("./tauri-bridge");
-  return createTauriBridge({
-    core: { invoke: async () => ({}) },
-    event: { listen: async () => () => {} }
+function loadPreloadBridge(platform) {
+  const source = readSource("..", "preload", "preload.js");
+  let exposed;
+  const ipcRenderer = {
+    invoke: () => Promise.resolve({}),
+    on() {},
+    send() {}
+  };
+  vm.runInNewContext(source, {
+    process: { platform },
+    require(name) {
+      assert.equal(name, "electron");
+      return {
+        contextBridge: { exposeInMainWorld: (_name, value) => { exposed = value; } },
+        ipcRenderer
+      };
+    }
   });
+  return exposed;
 }
 
-test("tauri-bridge and Tauri capabilities expose a Windows-only, narrow bridge", () => {
-  const windows = loadTauriBridgeFromScript();
-  const capabilities = JSON.parse(readSource("..", "..", "src-tauri", "capabilities", "default.json"));
-  const defaultCap = capabilities.find((entry) => entry.identifier === "default");
-  const tooltipCap = capabilities.find((entry) => entry.identifier === "tooltip");
-
+test("preload exposes a Windows-only, narrow bridge", () => {
+  const windows = loadPreloadBridge("win32");
+  const unsupported = loadPreloadBridge("linux");
   assert.equal(windows.platform, "win32");
-  assert.equal(windows.runtime, "tauri");
-  assert.equal(Object.isFrozen(windows), true);
+  assert.equal(unsupported.platform, "unsupported");
   assert.equal(typeof windows.setFloatingPinned, "function");
   assert.equal(typeof windows.restoreFloatingCapsule, "function");
   assert.equal(typeof windows.onFloatingDockState, "function");
@@ -117,33 +53,14 @@ test("tauri-bridge and Tauri capabilities expose a Windows-only, narrow bridge",
   assert.equal(windows.saveAppSettings, undefined);
   assert.equal(windows.ipcRenderer, undefined);
   assert.equal(windows.require, undefined);
-  assert.equal(windows.__TAURI__, undefined);
-  assert.equal(windows.invoke, undefined);
-
-  assert.deepEqual(defaultCap?.windows, ["main", "floating"]);
-  assert.deepEqual(defaultCap?.permissions, [
-    "core:event:allow-listen",
-    "core:event:allow-unlisten",
-    "core:window:allow-start-dragging"
-  ]);
-  assert.equal(defaultCap?.permissions?.includes("core:default"), false);
-  assert.deepEqual(tooltipCap?.windows, ["tooltip"]);
-  assert.deepEqual(tooltipCap?.permissions, [
-    "core:event:allow-listen",
-    "core:event:allow-unlisten"
-  ]);
-  assert.equal(tooltipCap?.permissions?.includes("core:default"), false);
 });
 
-test("renderer and Tauri desktop shell contain no macOS Electron implementation", () => {
+test("renderer and main process contain no macOS Electron implementation", () => {
   const files = [
     path.join(__dirname, "app.js"),
     path.join(__dirname, "styles.css"),
-    path.join(__dirname, "tauri-bridge.js"),
-    path.join(__dirname, "..", "..", "src-tauri", "src", "lib.rs"),
-    path.join(__dirname, "..", "..", "src-tauri", "src", "windows.rs"),
-    path.join(__dirname, "..", "..", "src-tauri", "src", "commands.rs"),
-    path.join(__dirname, "..", "..", "src-tauri", "src", "tray.rs")
+    path.join(__dirname, "..", "main", "main.js"),
+    path.join(__dirname, "..", "main", "windowPolicy.js")
   ];
   for (const file of files) {
     const source = fs.readFileSync(file, "utf8");
@@ -155,7 +72,6 @@ test("renderer always renders the Windows titlebar and Windows platform class", 
   const source = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
   assert.match(source, /document\.body\.className = "main-body platform-win32"/);
   assert.match(source, /<header class="app-titlebar">/);
-  assert.doesNotMatch(source, /data-tauri-drag-region/);
   assert.doesNotMatch(source, /applicationSettings|macApplicationSettingsSection|getAppSettings|saveAppSettings/);
   assert.doesNotMatch(source, /bindApplicationSettingsControls/);
 });
@@ -205,9 +121,8 @@ test("overview groups ChatGPT quota windows below their provider", () => {
 test("Agent workspace prefers 7d remaining and token trends without DeepSeek chat", () => {
   const appSource = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
   const styles = readStyles();
-  const bridgeSource = readSource("tauri-bridge.js");
-  const commandsSource = readSource("..", "..", "src-tauri", "src", "commands.rs");
-  const libSource = readSource("..", "..", "src-tauri", "src", "lib.rs");
+  const preloadSource = fs.readFileSync(path.join(__dirname, "..", "preload", "preload.js"), "utf8");
+  const mainSource = fs.readFileSync(path.join(__dirname, "..", "main", "main.js"), "utf8");
 
   assert.match(appSource, /function buildAgentUsageItems\(\)/);
   assert.match(appSource, /function agentTokenUsageCharts\(/);
@@ -217,16 +132,15 @@ test("Agent workspace prefers 7d remaining and token trends without DeepSeek cha
   assert.match(appSource, /ChatGPT、DeepSeek、Antigravity 的用量与额度/);
   assert.match(appSource, /getCodexTokenUsage|refreshCodexTokenUsageData/);
   assert.match(styles, /\.agent-token-hover-card\[hidden\]\s*\{\s*display:\s*none/);
-  assert.match(bridgeSource, /getCodexTokenUsage/);
-  assert.match(bridgeSource, /getAntigravityTokenUsage/);
-  assert.match(commandsSource, /pub async fn codex_token_usage/);
-  assert.match(commandsSource, /pub async fn antigravity_token_usage/);
-  assert.match(libSource, /commands::codex_token_usage/);
-  assert.match(libSource, /commands::antigravity_token_usage/);
+  assert.match(preloadSource, /getCodexTokenUsage/);
+  assert.match(preloadSource, /getAntigravityTokenUsage/);
+  assert.match(mainSource, /codex:token-usage/);
+  assert.match(mainSource, /antigravity:token-usage/);
   assert.doesNotMatch(appSource, /今日 Token|应用累计|测试 AI 调用|启用 AI 摘要/);
-  assert.doesNotMatch(bridgeSource, /testDeepSeekChat|SmartBrief|smart-brief/);
-  assert.doesNotMatch(commandsSource, /deepseekChatClient|chat\/completions|deepseek_chat/);
-  assert.equal(fs.existsSync(path.join(__dirname, "..", "..", "src-tauri", "src", "deepseek_chat.rs")), false);
+  assert.doesNotMatch(preloadSource, /testDeepSeekChat|SmartBrief|smart-brief/);
+  assert.doesNotMatch(mainSource, /deepseekChatClient|chat\/completions/);
+  assert.equal(fs.existsSync(path.join(__dirname, "..", "main", "deepseekChatClient.js")), false);
+  assert.equal(fs.existsSync(path.join(__dirname, "..", "main", "deepseekTokenUsage.js")), false);
 });
 
 test("GitHub uses the localized service-health label", () => {
@@ -267,8 +181,8 @@ test("overview cache stores data only and restores it through the current render
 
 test("DeepSeek exposes only balance configuration and balance display", () => {
   const appSource = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
-  const bridgeSource = readSource("tauri-bridge.js");
-  const commandsSource = readSource("..", "..", "src-tauri", "src", "commands.rs");
+  const preloadSource = fs.readFileSync(path.join(__dirname, "..", "preload", "preload.js"), "utf8");
+  const mainSource = fs.readFileSync(path.join(__dirname, "..", "main", "main.js"), "utf8");
   const buildStart = appSource.indexOf("function buildAgentUsageItems()");
   const buildEnd = appSource.indexOf("function deepseekCompactSection()", buildStart);
   const buildSource = appSource.slice(buildStart, buildEnd);
@@ -277,24 +191,20 @@ test("DeepSeek exposes only balance configuration and balance display", () => {
   assert.match(buildSource, /primaryDeepSeekBalance/);
   assert.match(buildSource, /tokenUsage: null/);
   assert.doesNotMatch(appSource, /今日 Token|应用累计|测试 AI 调用|启用 AI 摘要/);
-  assert.doesNotMatch(bridgeSource, /testDeepSeekChat|SmartBrief|smart-brief/);
-  assert.match(commandsSource, /pub fn deepseek_get_settings/);
-  assert.match(commandsSource, /pub async fn deepseek_save_settings/);
-  assert.match(commandsSource, /pub async fn deepseek_usage/);
-  assert.doesNotMatch(commandsSource, /deepseekChatClient|chat\/completions/);
+  assert.doesNotMatch(preloadSource, /testDeepSeekChat|SmartBrief|smart-brief/);
+  assert.doesNotMatch(mainSource, /deepseekChatClient|chat\/completions/);
 });
 
 test("notification summaries are generated automatically by local rules", () => {
   const appSource = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
-  const summarySource = sourceSection(
-    readSource("..", "..", "..", "..", "crates", "winplate-local-api", "src", "notifications.rs"),
-    "pub struct NotificationSummaryService",
-    "pub fn schedule_refresh("
+  const summarySource = fs.readFileSync(
+    path.join(__dirname, "..", "main", "notifications", "summaryService.js"),
+    "utf8"
   );
 
   assert.match(appSource, /通知摘要/);
   assert.match(appSource, /Local rules automatically classify, deduplicate, and group updates/);
-  assert.match(summarySource, /create_local_digest/);
+  assert.match(summarySource, /createLocalDigest/);
   assert.doesNotMatch(summarySource, /callChat|DeepSeek|responseFormat|persistDigest/);
 });
 
@@ -451,7 +361,7 @@ test("floating health module shows whole BPM values and opens the Health section
 
   assert.match(renderSource, /<strong class="metric">\$\{healthMetric\(statusData\.heart\.heartRate\)\}<\/strong>/);
   assert.match(updateSource, /<strong class="metric">\$\{healthMetric\(statusData\.heart\.heartRate\)\}<\/strong>/);
-  assert.match(renderSource, /heartModule\.addEventListener\("click", \(\) => Promise\.resolve\(window\.winplate\?\.showMainWindow\?\.\("Heart"\)\)\.catch/);
+  assert.match(renderSource, /heartModule\.addEventListener\("click", \(\) => window\.winplate\.showMainWindow\("Heart"\)\)/);
   assert.match(renderSource, /heartModule\.addEventListener\("keydown", \(event\) =>/);
   assert.match(renderSource, /heartModule\.setAttribute\("aria-label", "Open Health section"\)/);
   assert.match(renderSource, /bindSystemTooltip\(heartModule, heartCapsulePreviewPayload\)/);
@@ -460,8 +370,7 @@ test("floating health module shows whole BPM values and opens the Health section
 
 test("capsule non-weather health previews use readable, source-specific cards", () => {
   const tooltipSource = sourceSection(readSource("app.js"), "function renderTooltip(", "function qweatherServiceCard");
-  const windowsSource = readSource("..", "..", "src-tauri", "src", "windows.rs");
-  const tooltipSizesSection = sourceSection(windowsSource, "pub fn tooltip_size_for_type(", "fn sanitize_scale(");
+  const windowsSource = readSource("..", "main", "windows.js");
 
   for (const marker of [
     /github-preview-kicker/,
@@ -475,11 +384,10 @@ test("capsule non-weather health previews use readable, source-specific cards", 
     assert.match(tooltipSource, new RegExp(`network-metric-icon network-icon-${metric}`));
   }
   assert.match(readSource("components", "notificationDigest.js"), /notification-capsule-context/);
-  assert.match(tooltipSizesSection, /"codex" => LogicalSize \{\s*width: 276\.0,\s*height: 224\.0/);
-  assert.match(tooltipSizesSection, /"network" => LogicalSize \{\s*width: 260\.0,\s*height: 176\.0/);
-  assert.match(tooltipSizesSection, /"github" => LogicalSize \{\s*width: 360\.0,\s*height: 276\.0/);
-  assert.match(tooltipSizesSection, /"notifications" => LogicalSize \{\s*width: 320\.0,\s*height: 224\.0/);
-  assert.match(tooltipSizesSection, /"heart" => LogicalSize \{\s*width: 252\.0,\s*height: 196\.0/);
+  assert.match(windowsSource, /const CODEX_TOOLTIP_SIZE = \{ width: 276, height: 224 \}/);
+  assert.match(windowsSource, /const NETWORK_TOOLTIP_SIZE = \{ width: 260, height: 176 \}/);
+  assert.match(windowsSource, /const GITHUB_TOOLTIP_SIZE = \{ width: 360, height: 276 \}/);
+  assert.match(windowsSource, /const NOTIFICATION_TOOLTIP_SIZE = \{ width: 320, height: 224 \}/);
 });
 
 test("capsule heart preview shows the 24h trend instead of placeholder lines", () => {
@@ -621,8 +529,7 @@ test("top-docked status derives alert color and unread mail from source-owned st
 
 test("mail workspace exposes mark-all-read and a per-message mark-unread control", () => {
   const appSource = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
-  const bridgeSource = readSource("tauri-bridge.js");
-  const commandsSource = readSource("..", "..", "src-tauri", "src", "commands.rs");
+  const preload = fs.readFileSync(path.join(__dirname, "..", "preload", "preload.js"), "utf8");
   const styles = readStyles();
   const mailStart = appSource.indexOf("function mailContent()");
   const mailEnd = appSource.indexOf("function notificationContent()", mailStart);
@@ -640,10 +547,8 @@ test("mail workspace exposes mark-all-read and a per-message mark-unread control
   assert.match(mailSource, /id="mark-all-mail-read"/);
   assert.match(mailSource, /全部已读/);
   assert.match(bindSource, /window\.winplate\.markAllMailRead\(\)/);
-  assert.match(bridgeSource, /markAllMailRead:\s*Object\.freeze\(\{\s*command:\s*"mail_mark_all_read"\s*\}\)/);
-  assert.match(bridgeSource, /markMailUnread:\s*Object\.freeze\(\{\s*command:\s*"mail_mark_unread"/);
-  assert.match(commandsSource, /pub async fn mail_mark_all_read\(/);
-  assert.match(commandsSource, /pub async fn mail_mark_unread\(/);
+  assert.match(preload, /markAllMailRead: \(\) => ipcRenderer\.invoke\("mail:mark-all-read"\)/);
+  assert.match(preload, /markMailUnread: \(uid\) => ipcRenderer\.invoke\("mail:mark-unread", uid\)/);
   assert.match(detailSource, /mail-mark-unread-button/);
   assert.match(detailSource, /标记未读/);
   assert.match(clickSource, /markOpenedMailUnread\(\)/);
@@ -825,390 +730,4 @@ test("main renderer avoids rebuilding mail HTML and caches dashboard snapshots o
 test("renderer CSP allows only the intended external image capability", () => {
   const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
   assert.match(html, /img-src[^;]*https:/);
-});
-
-test("renderer loads tauri-bridge.js before bootstrap.mjs and permits Tauri IPC in CSP", () => {
-  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
-  const appSource = readSource("app.js");
-  const bridgeIndex = html.indexOf('<script src="./tauri-bridge.js"></script>');
-  const bootstrapIndex = html.indexOf('<script type="module" src="./bootstrap.mjs"></script>');
-  assert.ok(bridgeIndex >= 0 && bootstrapIndex > bridgeIndex, "tauri-bridge.js must load before bootstrap.mjs");
-
-  const cspMatch = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/i);
-  assert.ok(cspMatch, "CSP meta tag must exist");
-  const csp = cspMatch[1];
-  const directives = csp.split(";").map((part) => part.trim()).filter(Boolean);
-  const connectSrc = directives.find((part) => part.startsWith("connect-src "));
-  assert.ok(connectSrc, "CSP must declare connect-src");
-  for (const allowed of ["'self'", "ipc:", "http://ipc.localhost", "https://ipc.localhost", "tauri:"]) {
-    assert.ok(connectSrc.includes(allowed), `connect-src must allow ${allowed}`);
-  }
-  assert.equal(connectSrc.includes("127.0.0.1:8765"), false, "connect-src must not permit direct 127.0.0.1:8765 access");
-  for (const hardening of ["object-src 'none'", "base-uri 'none'", "form-action 'none'"]) {
-    assert.ok(directives.includes(hardening), `CSP must include ${hardening}`);
-  }
-  const scriptSrc = directives.find((part) => part.startsWith("script-src "));
-  assert.equal(scriptSrc, "script-src 'self'");
-  assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval/);
-  assert.doesNotMatch(appSource, /refreshLocalJson|http:\/\/127\.0\.0\.1:8765/);
-});
-
-test("tauri-bridge exposes exact 70 window.winplate members and registers all 61 commands in src-tauri", () => {
-  const { COMMAND_MAP } = require("./tauri-bridge");
-  const bridge = loadTauriBridgeFromScript();
-  const libSource = readSource("..", "..", "src-tauri", "src", "lib.rs");
-
-  assert.deepEqual(Object.keys(bridge).sort(), [...EXPECTED_WINPLATE_MEMBERS].sort());
-  assert.equal(Object.keys(bridge).length, 70);
-  assert.equal(bridge.platform, "win32");
-  assert.equal(bridge.runtime, "tauri");
-  assert.equal(bridge.ipcRenderer, undefined);
-  assert.equal(bridge.require, undefined);
-  assert.equal(bridge.__TAURI__, undefined);
-
-  const handlerBlock = sourceSection(libSource, "tauri::generate_handler![", "]);");
-  const registered = new Set(
-    Array.from(handlerBlock.matchAll(/commands::([a-z0-9_]+)/g), (match) => match[1])
-  );
-  const mappedCommands = Object.values(COMMAND_MAP).map((spec) => spec.command);
-  assert.equal(mappedCommands.length, 61);
-  for (const commandName of mappedCommands) {
-    assert.equal(registered.has(commandName), true, `src-tauri must register ${commandName}`);
-  }
-});
-
-test("src-tauri enforces window-label isolation, URL validation, secret masking, and navigation policies", () => {
-  const commandsSource = readSource("..", "..", "src-tauri", "src", "commands.rs");
-  const windowsSource = readSource("..", "..", "src-tauri", "src", "windows.rs");
-  const stateSource = readSource("..", "..", "src-tauri", "src", "state.rs");
-
-  const mainWindowGuarded = [
-    "settings_save",
-    "appearance_save_settings",
-    "github_open_profile",
-    "github_get_contributions",
-    "health_sync_publish_desktop_status",
-    "weather_set_location",
-    "weather_set_manual_location",
-    "weather_get_settings",
-    "weather_save_settings",
-    "weather_refresh_official_usage",
-    "mail_get_outline",
-    "mail_save_settings",
-    "mail_refresh",
-    "mail_get_message",
-    "email_read_message",
-    "mail_mark_all_read",
-    "mail_mark_unread",
-    "notifications_get_detail",
-    "notifications_mark_read",
-    "notifications_mark_read_many",
-    "notifications_mark_all_read",
-    "notifications_clear",
-    "notifications_clear_read",
-    "notifications_push_test",
-    "deepseek_get_settings",
-    "deepseek_save_settings",
-    "window_set_theme",
-    "window_minimize",
-    "window_toggle_maximize",
-    "window_close"
-  ];
-  for (const fnName of mainWindowGuarded) {
-    const start = commandsSource.indexOf(`fn ${fnName}(`);
-    assert.ok(start >= 0, `missing command ${fnName}`);
-    const body = commandsSource.slice(start, commandsSource.indexOf("\n}", start));
-    assert.match(body, /authorize_main_window\(window\.label\(\)\)\?/, `${fnName} must require main window sender`);
-  }
-
-  for (const fnName of [
-    "floating_set_pinned",
-    "floating_pin_interactive",
-    "floating_restore_capsule",
-    "tooltip_show",
-    "tooltip_hide"
-  ]) {
-    const start = commandsSource.indexOf(`fn ${fnName}(`);
-    assert.ok(start >= 0, `missing floating command ${fnName}`);
-    const body = commandsSource.slice(start, commandsSource.indexOf("\n}", start));
-    assert.match(body, /authorize_floating_window\(window\.label\(\)\)\?/, `${fnName} must require floating window sender`);
-  }
-
-  const deepseekUsageStart = commandsSource.indexOf("fn deepseek_usage(");
-  assert.match(
-    commandsSource.slice(deepseekUsageStart, commandsSource.indexOf("\n}", deepseekUsageStart)),
-    /authorize_usage_window\(window\.label\(\)\)\?/
-  );
-
-  assert.match(commandsSource, /let include_pairing_token = window\.label\(\) == MAIN_WINDOW_LABEL;/);
-  assert.match(commandsSource, /if !include_pairing_token \{\s*status\.connection_urls\.clear\(\);\s*\}/);
-  assert.match(commandsSource, /validate_github_profile_url\(/);
-  assert.doesNotMatch(commandsSource, /write_hkcu_environment_var\("GITHUB_TOKEN"|write_hkcu_environment_var\("QQ_MAIL_AUTH_CODE"/);
-  assert.match(stateSource, /has_github_token/);
-
-  assert.equal((windowsSource.match(/\.on_new_window\(\|_url, _features\| NewWindowResponse::Deny\)/g) || []).length, 3);
-  assert.equal((windowsSource.match(/\.on_navigation\(is_allowed_app_navigation\)/g) || []).length, 3);
-  assert.match(windowsSource, /pub const TOOLTIP_IDLE_DESTROY_MS: u64 = 15_000;/);
-  assert.match(windowsSource, /const FLOATING_TOPMOST_WATCHDOG_MS: u64 = 5_000;/);
-  assert.doesNotMatch(windowsSource, /screen-saver/);
-});
-
-test("renderer routes manual mail refresh through window.winplate and wires Tauri drag regions safely", () => {
-  const { JSDOM } = require("jsdom");
-  const appSource = readSource("app.js");
-  const styles = readStyles();
-
-  const mailRefreshSection = sourceSection(appSource, "function bindMailControls()", "async function openMailDetail");
-  assert.match(mailRefreshSection, /window\.winplate\?\.refreshMailOutline/);
-  assert.match(mailRefreshSection, /await window\.winplate\.refreshMailOutline\(\)/);
-
-  assert.doesNotMatch(appSource, /data-tauri-drag-region/);
-  assert.match(appSource, /<header class="app-titlebar">/);
-  assert.match(appSource, /<div class="titlebar-drag-region" aria-hidden="true"><\/div>/);
-  assert.match(appSource, /<div class="titlebar-weather no-drag" id="titlebar-weather">/);
-  assert.match(appSource, /<div class="titlebar-clock no-drag">/);
-  assert.match(appSource, /<div class="window-controls no-drag">/);
-  assert.match(styles, /\.titlebar-drag-region\s*\{[^}]*height:\s*100%/);
-  assert.match(styles, /\[data-drag-region\]\s*\{[^}]*touch-action:\s*none/);
-
-  const dragSection = sourceSection(appSource, "const TAURI_DRAG_EXCLUDED_SELECTOR", "function bindFloatingPinControls");
-  const dom = new JSDOM(`<!doctype html><body>
-    <header class="app-titlebar">
-      <div class="titlebar-brand"><img src="icon.png" alt=""></div>
-      <div class="titlebar-drag-region"></div>
-      <div class="titlebar-weather no-drag"><span id="weather-temp">21</span></div>
-      <div class="titlebar-clock no-drag"><span id="clock-time">12:00</span></div>
-      <div class="window-controls no-drag"><button id="win-close" type="button">x</button></div>
-    </header>
-    <main class="floating-shell" id="floating-shell" data-drag-region>
-      <section class="status-capsule" data-drag-region>
-        <div class="module no-drag" id="mod"><span id="mod-label">GitHub</span></div>
-        <button id="pin-button" type="button">pin</button>
-      </section>
-    </main>
-  </body>`);
-
-  let dragStarts = 0;
-  const ctx = {
-    window: {
-      __TAURI__: {
-        window: {
-          getCurrentWindow: () => ({
-            startDragging: () => {
-              dragStarts += 1;
-              return Promise.resolve();
-            }
-          })
-        }
-      }
-    },
-    document: dom.window.document,
-    Element: dom.window.Element,
-    WeakSet,
-    Promise,
-    Math,
-    Number,
-    Boolean,
-    floatingDocked: false,
-    floatingPinned: false
-  };
-  vm.runInNewContext(`${dragSection}
-    this.bindTauriDragRegion = bindTauriDragRegion;
-    this.syncFloatingDragRegion = syncFloatingDragRegion;`, ctx);
-
-  const titlebar = dom.window.document.querySelector(".app-titlebar");
-  const dragRegion = dom.window.document.querySelector(".titlebar-drag-region");
-  const weatherTemp = dom.window.document.querySelector("#weather-temp");
-  const clockTime = dom.window.document.querySelector("#clock-time");
-  const closeButton = dom.window.document.querySelector("#win-close");
-  const shell = dom.window.document.querySelector("#floating-shell");
-  const capsule = dom.window.document.querySelector(".status-capsule");
-  const moduleLabel = dom.window.document.querySelector("#mod-label");
-  const pinButton = dom.window.document.querySelector("#pin-button");
-
-  ctx.bindTauriDragRegion(dragRegion);
-  ctx.bindTauriDragRegion(titlebar);
-  ctx.bindTauriDragRegion(shell, { canDrag: () => !ctx.floatingDocked && !ctx.floatingPinned });
-
-  const mouseEvent = (type, { button = 0, detail = 1, clientX = 0, clientY = 0, buttons } = {}) => (
-    new dom.window.MouseEvent(type, {
-      bubbles: true,
-      cancelable: true,
-      button,
-      detail,
-      clientX,
-      clientY,
-      buttons
-    })
-  );
-
-  const dragGesture = (target, { button = 0, detail = 1, dx = 8, dy = 0 } = {}) => {
-    target.dispatchEvent(mouseEvent("mousedown", { button, detail, clientX: 10, clientY: 10, buttons: 1 }));
-    dom.window.document.dispatchEvent(mouseEvent("mousemove", { button, clientX: 10 + dx, clientY: 10 + dy, buttons: 1 }));
-    dom.window.document.dispatchEvent(mouseEvent("mouseup", { button, detail, clientX: 10 + dx, clientY: 10 + dy, buttons: 0 }));
-  };
-
-  // Single click / sub-threshold jitter must not trigger dragging.
-  dragGesture(dragRegion, { dx: 2, dy: 2 });
-  assert.equal(dragStarts, 0, "sub-threshold pointer movement must preserve clicks and dblclicks");
-
-  // Double-click must not trigger dragging even with movement.
-  dragGesture(dragRegion, { detail: 2, dx: 12, dy: 0 });
-  assert.equal(dragStarts, 0, "double-click mousedown (detail !== 1) must not drag");
-
-  // Dragging across threshold invokes startDragging once (no double fire across parent titlebar).
-  dragGesture(dragRegion, { dx: 5, dy: 0 });
-  assert.equal(dragStarts, 1, "dragging on titlebar drag region invokes startDragging once (no double fire)");
-  dragGesture(titlebar, { dx: 0, dy: 6 });
-  assert.equal(dragStarts, 2);
-
-  dragGesture(dragRegion, { button: 2, dx: 10 });
-  assert.equal(dragStarts, 2, "secondary mouse button must not drag");
-  dragGesture(weatherTemp, { dx: 10 });
-  assert.equal(dragStarts, 2, ".titlebar-weather.no-drag must not drag");
-  dragGesture(clockTime, { dx: 10 });
-  assert.equal(dragStarts, 2, ".titlebar-clock.no-drag must not drag");
-  dragGesture(closeButton, { dx: 10 });
-  assert.equal(dragStarts, 2, "buttons inside window-controls must not drag");
-
-  dragGesture(capsule, { dx: 6 });
-  assert.equal(dragStarts, 3);
-  dragGesture(moduleLabel, { dx: 10 });
-  assert.equal(dragStarts, 3, ".no-drag descendant must not drag");
-  dragGesture(pinButton, { dx: 10 });
-  assert.equal(dragStarts, 3, "pin button must not drag");
-
-  ctx.floatingPinned = true;
-  ctx.syncFloatingDragRegion();
-  assert.equal(shell.hasAttribute("data-drag-region"), false);
-  assert.equal(capsule.hasAttribute("data-drag-region"), false);
-  assert.equal(shell.hasAttribute("data-tauri-drag-region"), false);
-  dragGesture(capsule, { dx: 10 });
-  assert.equal(dragStarts, 3, "pinned floating shell must not drag");
-
-  ctx.floatingPinned = false;
-  ctx.floatingDocked = true;
-  ctx.syncFloatingDragRegion();
-  assert.equal(shell.hasAttribute("data-drag-region"), false);
-  dragGesture(capsule, { dx: 10 });
-  assert.equal(dragStarts, 3, "docked floating shell must not drag");
-
-  ctx.floatingDocked = false;
-  ctx.syncFloatingDragRegion();
-  assert.equal(shell.hasAttribute("data-drag-region"), true);
-  assert.equal(capsule.hasAttribute("data-drag-region"), true);
-  dragGesture(capsule, { dx: 6 });
-  assert.equal(dragStarts, 4);
-});
-
-test("floating and tooltip views isolate privileged commands and listeners while flushing ready signal", async () => {
-  const appSource = readSource("app.js");
-  const invokeCalls = [];
-  const createContext = (viewName) => {
-    const storage = new Map([["winplate-theme", "dark"]]);
-    const context = {
-      view: viewName,
-      localStorage: {
-        getItem: (key) => storage.get(key) ?? null,
-        removeItem: (key) => storage.delete(key)
-      },
-      window: {
-        winplate: {
-          getAppearanceSettings: async () => {
-            invokeCalls.push(`${viewName}:appearance_get_settings`);
-            return { theme: "light", accent: "blue", opacity: 0.9, density: "compact" };
-          },
-          getSettings: async () => {
-            invokeCalls.push(`${viewName}:settings_get`);
-            return {
-              appearance: { theme: "dark", accent: "green", opacity: 0.94, density: "comfortable" },
-              modules: { refreshSeconds: { mail: 30 } }
-            };
-          },
-          saveAppearanceSettings: async () => {
-            invokeCalls.push(`${viewName}:appearance_save_settings`);
-          },
-          publishDesktopStatus: async () => {
-            invokeCalls.push(`${viewName}:health_sync_publish_desktop_status`);
-          },
-          setWindowTheme: async () => {
-            invokeCalls.push(`${viewName}:window_set_theme`);
-          },
-          getMailSettings: async () => {
-            invokeCalls.push(`${viewName}:mail_get_settings`);
-            return { configured: true };
-          },
-          getMailOutline: async () => {
-            invokeCalls.push(`${viewName}:mail_get_outline`);
-            return { items: [] };
-          },
-          refreshMailOutline: async () => {
-            invokeCalls.push(`${viewName}:mail_refresh`);
-            return { items: [] };
-          },
-          getMailUnreadCount: async () => {
-            invokeCalls.push(`${viewName}:mail_get_unread_count`);
-            return { unreadCount: 7, availability: "live" };
-          }
-        }
-      },
-      THEME_STORAGE_KEY: "winplate-theme",
-      ACCENT_COLORS: { green: "#10a37f", blue: "#2563eb" },
-      DEFAULT_MAIL_AUTO_REFRESH_SECONDS: 30,
-      themePreference: "system",
-      accentPreference: "green",
-      mailAutoRefreshSeconds: 30,
-      appSettings: {
-        appearance: { theme: "system", accent: "green", opacity: 0.94, density: "comfortable" },
-        modules: { refreshSeconds: { mail: 30 } }
-      },
-      mailSettings: {},
-      mailOutline: { availability: "loading", items: [] },
-      desktopStatusPublishTimer: null,
-      normalizeMailAutoRefreshSeconds: (v) => Number(v) || 30,
-      buildDesktopStatusSnapshot: () => ({ schemaVersion: 1 }),
-      applyMainTheme: () => {},
-      updateCurrentViewDom: () => {},
-      hydrateNotifications: async () => {},
-      setTimeout,
-      clearTimeout,
-      console,
-      Promise,
-      Number,
-      Math,
-      Boolean,
-      Array
-    };
-    vm.runInNewContext([
-      sourceSection(appSource, "function scheduleDesktopStatusPublish()", "function normalizeGithub("),
-      sourceSection(appSource, "async function hydrateAppearanceSettings()", "function themeSelector()"),
-      sourceSection(appSource, "function dockedUnreadMailCount(", "function renderDockedFloating()"),
-      sourceSection(appSource, "async function hydrateMail(", "function changeGithubContributionMonth("),
-      sourceSection(appSource, "async function refreshMailData(", "async function refreshNotificationData(")
-    ].join("\n"), context);
-    return context;
-  };
-
-  const tooltipCtx = createContext("tooltip");
-  await tooltipCtx.hydrateAppearanceSettings();
-  tooltipCtx.scheduleDesktopStatusPublish();
-  await tooltipCtx.hydrateMail({ force: true });
-  await tooltipCtx.refreshMailData({ force: true });
-  await new Promise((resolve) => setTimeout(resolve, 170));
-  assert.deepEqual(invokeCalls, ["tooltip:appearance_get_settings"]);
-
-  invokeCalls.length = 0;
-  const floatingCtx = createContext("floating");
-  floatingCtx.scheduleDesktopStatusPublish();
-  await floatingCtx.hydrateMail({ force: true });
-  await floatingCtx.refreshMailData({ force: true });
-  await new Promise((resolve) => setTimeout(resolve, 170));
-  assert.deepEqual(invokeCalls, ["floating:mail_get_unread_count"]);
-  assert.equal(floatingCtx.dockedUnreadMailCount(), 7);
-
-  const startupTail = appSource.slice(appSource.indexOf('Promise.all([hydrateAppearanceSettings(), hydrateQWeatherUsage()])'));
-  const mainListenerBlock = sourceSection(startupTail, 'if (view === "main") {', 'if (["main", "floating", "tooltip"].includes(view))');
-  assert.match(mainListenerBlock, /window\.winplate\?\.onNavigate\?\./);
-  assert.match(mainListenerBlock, /window\.winplate\?\.onMaximizedChange\?\./);
-  assert.match(startupTail, /window\.winplate\?\.notifyWindowReady\?\./);
 });

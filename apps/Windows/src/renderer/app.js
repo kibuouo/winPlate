@@ -207,12 +207,11 @@ function buildDesktopStatusSnapshot() {
 }
 
 function scheduleDesktopStatusPublish() {
-  if (view !== "main" || !window.winplate?.publishDesktopStatus) return;
+  if (!window.winplate?.publishDesktopStatus) return;
   clearTimeout(desktopStatusPublishTimer);
   desktopStatusPublishTimer = setTimeout(() => {
-    if (view !== "main") return;
     window.winplate.publishDesktopStatus(buildDesktopStatusSnapshot()).catch((error) => {
-      console.warn("Desktop status publish failed:", error?.message || error);
+      console.warn("Desktop status publish failed:", error.message);
     });
   }, 150);
 }
@@ -749,11 +748,7 @@ function applyMainTheme() {
   document.documentElement.style.setProperty("--user-accent", accent);
   document.documentElement.style.setProperty("--window-opacity", String(appSettings.appearance.opacity));
   document.documentElement.style.setProperty("--window-opacity-percent", `${Math.round(appSettings.appearance.opacity * 100)}%`);
-  if (view === "main" && window.winplate?.setWindowTheme) {
-    Promise.resolve(window.winplate.setWindowTheme(theme)).catch((error) => {
-      console.warn("Failed to set window theme:", error?.message || error);
-    });
-  }
+  if (view === "main") window.winplate.setWindowTheme(theme);
   if (view === "main" && mailDetail.open) {
     const frame = document.querySelector("iframe.mail-detail-frame");
     if (frame) delete frame.dataset.mailFrameBound;
@@ -806,16 +801,13 @@ async function setAccentPreference(accent) {
 }
 
 async function hydrateAppearanceSettings() {
-  const isMainView = view === "main";
-  const isTooltipView = view === "tooltip";
-  const legacyTheme = isTooltipView ? null : localStorage.getItem(THEME_STORAGE_KEY);
+  const legacyTheme = localStorage.getItem(THEME_STORAGE_KEY);
   try {
-    const settings = !isTooltipView && window.winplate?.getSettings
+    const settings = window.winplate.getSettings
       ? await window.winplate.getSettings()
       : null;
     if (settings) appSettings = settings;
-    const appearance = settings?.appearance
-      || (window.winplate?.getAppearanceSettings ? await window.winplate.getAppearanceSettings() : null);
+    const appearance = settings?.appearance || await window.winplate.getAppearanceSettings();
     themePreference = ["light", "dark", "system"].includes(appearance?.theme)
       ? appearance.theme
       : "system";
@@ -825,10 +817,8 @@ async function hydrateAppearanceSettings() {
     );
     appSettings.appearance.theme = themePreference;
     appSettings.appearance.accent = accentPreference;
-    if (appearance?.opacity != null) appSettings.appearance.opacity = appearance.opacity;
-    if (appearance?.density) appSettings.appearance.density = appearance.density;
     appSettings.modules.refreshSeconds.mail = mailAutoRefreshSeconds;
-    if (isMainView && legacyTheme && ["light", "dark", "system"].includes(legacyTheme)) {
+    if (legacyTheme && ["light", "dark", "system"].includes(legacyTheme)) {
       themePreference = legacyTheme;
       await window.winplate.saveAppearanceSettings({
         theme: legacyTheme,
@@ -1679,6 +1669,25 @@ function withRendererRefreshTimeout(operation, label, timeoutMs = RENDERER_REFRE
   return Promise.race([Promise.resolve(operation), timeout]).finally(() => clearTimeout(timer));
 }
 
+async function refreshLocalJson(path, label) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), RENDERER_REFRESH_TIMEOUT_MS);
+  try {
+    const response = await fetch(`http://127.0.0.1:8765${path}`, {
+      method: "POST",
+      signal: controller.signal
+    });
+    const payload = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(payload?.detail || `${label}失败: HTTP ${response.status}`);
+    return payload;
+  } catch (error) {
+    if (error?.name === "AbortError") throw new Error(`${label}超时，请稍后重试`);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function resetRefreshButton(selector) {
   const button = document.querySelector(selector);
   if (!button) return;
@@ -2439,127 +2448,16 @@ function weatherDashboardCard({ interactive = false } = {}) {
     </article>`;
 }
 
-const TAURI_DRAG_EXCLUDED_SELECTOR = [
-  ".no-drag",
-  "button",
-  "a",
-  "input",
-  "select",
-  "textarea",
-  "summary",
-  "[role='button']",
-  "[role='link']",
-  "[contenteditable='true']"
-].join(", ");
-const TAURI_DRAG_THRESHOLD_PX = 4;
-const handledTauriDragEvents = typeof WeakSet === "function" ? new WeakSet() : null;
-let activeTauriDragSession = null;
-
-function isTauriDragExcludedTarget(target) {
-  const element = target?.nodeType === 1 ? target : target?.parentElement;
-  if (!element || typeof element.closest !== "function") return false;
-  return Boolean(element.closest(TAURI_DRAG_EXCLUDED_SELECTOR));
-}
-
-function cancelTauriDragSession() {
-  if (!activeTauriDragSession) return;
-  activeTauriDragSession.cleanup();
-  activeTauriDragSession = null;
-}
-
-function startTauriWindowDrag() {
-  const currentWindow = window.__TAURI__?.window?.getCurrentWindow?.();
-  if (typeof currentWindow?.startDragging !== "function") return;
-  try {
-    Promise.resolve(currentWindow.startDragging()).catch(() => {});
-  } catch {
-    // Ignore drag errors outside Tauri or when dragging is unavailable.
-  }
-}
-
-function bindTauriDragRegion(element, { canDrag = () => true } = {}) {
-  if (!element || element.dataset?.tauriDragBound === "true") return;
-  if (element.dataset) element.dataset.tauriDragBound = "true";
-  element.addEventListener("mousedown", (event) => {
-    if (event.defaultPrevented) return;
-    if (event.button !== 0 || event.detail !== 1) return;
-    if (handledTauriDragEvents?.has(event)) return;
-    if (!canDrag()) return;
-    if (isTauriDragExcludedTarget(event.target)) return;
-    handledTauriDragEvents?.add(event);
-    cancelTauriDragSession();
-
-    const startX = Number(event.clientX) || 0;
-    const startY = Number(event.clientY) || 0;
-    const doc = element.ownerDocument || (typeof document !== "undefined" ? document : null);
-    const win = doc?.defaultView || (typeof window !== "undefined" ? window : null);
-
-    const handleMove = (moveEvent) => {
-      if (typeof moveEvent.buttons === "number" && moveEvent.buttons > 0 && (moveEvent.buttons & 1) === 0) {
-        cancelTauriDragSession();
-        return;
-      }
-      if (!canDrag()) {
-        cancelTauriDragSession();
-        return;
-      }
-      const deltaX = (Number(moveEvent.clientX) || 0) - startX;
-      const deltaY = (Number(moveEvent.clientY) || 0) - startY;
-      if (Math.hypot(deltaX, deltaY) < TAURI_DRAG_THRESHOLD_PX) return;
-      cancelTauriDragSession();
-      startTauriWindowDrag();
-    };
-
-    const handleEnd = () => {
-      cancelTauriDragSession();
-    };
-
-    const cleanup = () => {
-      if (typeof doc?.removeEventListener === "function") {
-        doc.removeEventListener("mousemove", handleMove, true);
-        doc.removeEventListener("mouseup", handleEnd, true);
-      }
-      if (typeof win?.removeEventListener === "function") {
-        win.removeEventListener("blur", handleEnd);
-      }
-    };
-
-    activeTauriDragSession = { cleanup };
-    if (typeof doc?.addEventListener === "function") {
-      doc.addEventListener("mousemove", handleMove, true);
-      doc.addEventListener("mouseup", handleEnd, true);
-    }
-    if (typeof win?.addEventListener === "function") {
-      win.addEventListener("blur", handleEnd);
-    }
-  });
-}
-
-function syncFloatingDragRegion() {
-  const shell = document.querySelector("#floating-shell");
-  const capsule = shell?.querySelector?.(".status-capsule");
-  const draggable = !floatingDocked && !floatingPinned;
-  [shell, capsule].forEach((node) => {
-    if (!node || typeof node.setAttribute !== "function") return;
-    if (draggable) node.setAttribute("data-drag-region", "");
-    else node.removeAttribute("data-drag-region");
-  });
-}
-
 function bindFloatingPinControls(pinButton) {
   if (pinButton) {
     pinButton.addEventListener("click", async (event) => {
       event.stopPropagation();
       floatingPinned = !floatingPinned;
       pinButton.classList.toggle("active", floatingPinned);
-      syncFloatingDragRegion();
-      try {
-        await window.winplate?.setFloatingPinned?.(floatingPinned);
-        if (floatingPinned) {
-          Promise.resolve(window.winplate?.setFloatingPinInteractive?.(true)).catch(() => {});
-        }
-      } catch (error) {
-        console.warn("Failed to set floating pin state:", error?.message || error);
+      await window.winplate.setFloatingPinned(floatingPinned);
+
+      if (floatingPinned) {
+        window.winplate.setFloatingPinInteractive(true);
       }
     });
   }
@@ -2568,12 +2466,12 @@ function bindFloatingPinControls(pinButton) {
     if (!floatingPinned) return;
     const target = document.elementFromPoint(event.clientX, event.clientY);
     const overFloatingControl = Boolean(target?.closest?.("#pin-button"));
-    Promise.resolve(window.winplate?.setFloatingPinInteractive?.(overFloatingControl)).catch(() => {});
+    window.winplate.setFloatingPinInteractive(overFloatingControl);
   };
 
   document.onmouseleave = () => {
     if (floatingPinned) {
-      Promise.resolve(window.winplate?.setFloatingPinInteractive?.(false)).catch(() => {});
+      window.winplate.setFloatingPinInteractive(false);
     }
   };
 }
@@ -2612,10 +2510,6 @@ function dockedWeatherAlertState(current = weatherAlerts, summary = notification
 }
 
 function dockedUnreadMailCount(outline = mailOutline) {
-  if (outline && outline.unreadCount !== null && outline.unreadCount !== undefined && outline.unreadCount !== "") {
-    const count = Number(outline.unreadCount);
-    if (Number.isFinite(count) && count >= 0) return Math.floor(count);
-  }
   const items = Array.isArray(outline?.items) ? outline.items : [];
   return items.filter((item) => {
     const labels = Array.isArray(item?.labels) ? item.labels : [];
@@ -2684,11 +2578,7 @@ function renderDockedFloating() {
 
   restoreButton.addEventListener("click", async (event) => {
     event.stopPropagation();
-    try {
-      await window.winplate?.restoreFloatingCapsule?.();
-    } catch (error) {
-      console.warn("Failed to restore floating capsule:", error?.message || error);
-    }
+    await window.winplate.restoreFloatingCapsule();
   });
 }
 
@@ -2702,8 +2592,8 @@ function renderFloating() {
   const codexQuota = codexCapsuleQuota(codex);
   document.body.className = "floating-body";
   appRoot.innerHTML = `
-    <main class="floating-shell" id="floating-shell"${!floatingDocked && !floatingPinned ? " data-drag-region" : ""} aria-label="WinPlate status">
-      <section class="status-capsule"${!floatingDocked && !floatingPinned ? " data-drag-region" : ""}>
+    <main class="floating-shell" id="floating-shell" aria-label="WinPlate status">
+      <section class="status-capsule">
         <div class="status-layout">
           <div class="status-group app-status">
             <div class="module interactive-module github-module no-drag" id="github-module" data-module-id="github" ${moduleHealthAttributes("github")} ${moduleEnabled("github") ? "" : "hidden"} role="link" tabindex="0" aria-label="Open GitHub section">
@@ -2756,18 +2646,13 @@ function renderFloating() {
   bindAvatarFallbacks(appRoot);
 
   const shell = document.querySelector("#floating-shell");
-  if (typeof bindTauriDragRegion === "function") {
-    bindTauriDragRegion(shell, { canDrag: () => !floatingDocked && !floatingPinned });
-  }
-  shell.addEventListener("dblclick", () => Promise.resolve(window.winplate?.showMainWindow?.()).catch(() => {}));
+  shell.addEventListener("dblclick", () => window.winplate.showMainWindow());
   shell.addEventListener("click", (event) => {
     if (event.target === shell || event.target.classList.contains("status-capsule")) {
-      Promise.resolve(window.winplate?.showMainWindow?.()).catch(() => {});
+      window.winplate.showMainWindow();
     }
   });
-  document.querySelector("#settings-button").addEventListener("click", () => (
-    Promise.resolve(window.winplate?.showMainWindow?.("Settings")).catch(() => {})
-  ));
+  document.querySelector("#settings-button").addEventListener("click", () => window.winplate.showMainWindow("Settings"));
   const pinButton = document.querySelector("#pin-button");
   const githubModule = document.querySelector(".github-module");
   const codexModule = document.querySelector(".codex-module");
@@ -2780,7 +2665,7 @@ function renderFloating() {
     module.addEventListener("mouseenter", () => {
       clearTimeout(tooltipHideTimer);
       const rect = module.getBoundingClientRect();
-      Promise.resolve(window.winplate?.showTooltip?.({
+      window.winplate.showTooltip({
         anchor: {
           x: rect.left,
           y: rect.top,
@@ -2789,29 +2674,25 @@ function renderFloating() {
           relativeToFloatingWindow: true
         },
         data: typeof data === "function" ? data() : data
-      })).catch(() => {});
+      });
     });
     module.addEventListener("mouseleave", () => {
-      tooltipHideTimer = setTimeout(() => {
-        Promise.resolve(window.winplate?.hideTooltip?.()).catch(() => {});
-      }, 80);
+      tooltipHideTimer = setTimeout(() => window.winplate.hideTooltip(), 80);
     });
   }
 
-  githubModule.addEventListener("click", () => (
-    Promise.resolve(window.winplate?.showMainWindow?.("GitHub")).catch(() => {})
-  ));
+  githubModule.addEventListener("click", () => window.winplate.showMainWindow("GitHub"));
   githubModule.addEventListener("keydown", (event) => {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      Promise.resolve(window.winplate?.showMainWindow?.("GitHub")).catch(() => {});
+      window.winplate.showMainWindow("GitHub");
     }
   });
 
   githubModule.addEventListener("mouseenter", () => {
     clearTimeout(tooltipHideTimer);
     const rect = githubModule.getBoundingClientRect();
-    Promise.resolve(window.winplate?.showTooltip?.({
+    window.winplate.showTooltip({
       anchor: {
         x: rect.left,
         y: rect.top,
@@ -2823,21 +2704,17 @@ function renderFloating() {
         type: "github",
         github: statusData.github
       }
-    })).catch(() => {});
+    });
   });
   githubModule.addEventListener("mouseleave", () => {
-    tooltipHideTimer = setTimeout(() => {
-      Promise.resolve(window.winplate?.hideTooltip?.()).catch(() => {});
-    }, 80);
+    tooltipHideTimer = setTimeout(() => window.winplate.hideTooltip(), 80);
   });
 
-  codexModule.addEventListener("click", () => (
-    Promise.resolve(window.winplate?.showMainWindow?.("Agent")).catch(() => {})
-  ));
+  codexModule.addEventListener("click", () => window.winplate.showMainWindow("Agent"));
   codexModule.addEventListener("keydown", (event) => {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      Promise.resolve(window.winplate?.showMainWindow?.("Agent")).catch(() => {});
+      window.winplate.showMainWindow("Agent");
     }
   });
   codexModule.setAttribute("role", "link");
@@ -2846,7 +2723,7 @@ function renderFloating() {
   codexModule.addEventListener("mouseenter", () => {
     clearTimeout(tooltipHideTimer);
     const rect = codexModule.getBoundingClientRect();
-    Promise.resolve(window.winplate?.showTooltip?.({
+    window.winplate.showTooltip({
       anchor: {
         x: rect.left,
         y: rect.top,
@@ -2865,17 +2742,13 @@ function renderFloating() {
         antigravity: statusData.antigravity,
         deepseek: statusData.deepseek
       }
-    })).catch(() => {});
+    });
   });
   codexModule.addEventListener("mouseleave", () => {
-    tooltipHideTimer = setTimeout(() => {
-      Promise.resolve(window.winplate?.hideTooltip?.()).catch(() => {});
-    }, 80);
+    tooltipHideTimer = setTimeout(() => window.winplate.hideTooltip(), 80);
   });
 
-  weatherModule.addEventListener("click", () => (
-    Promise.resolve(window.winplate?.showMainWindow?.("QWeather")).catch(() => {})
-  ));
+  weatherModule.addEventListener("click", () => window.winplate.showMainWindow("QWeather"));
   bindSystemTooltip(weatherModule, () => {
     const currentWeather = statusData.weather || mockStatus.weather;
     const { time, date: fullDate } = weatherDateTime();
@@ -2898,11 +2771,11 @@ function renderFloating() {
       date: fullDate
     };
   });
-  heartModule.addEventListener("click", () => Promise.resolve(window.winplate?.showMainWindow?.("Heart")).catch(() => {}));
+  heartModule.addEventListener("click", () => window.winplate.showMainWindow("Heart"));
   heartModule.addEventListener("keydown", (event) => {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      Promise.resolve(window.winplate?.showMainWindow?.("Heart")).catch(() => {});
+      window.winplate.showMainWindow("Heart");
     }
   });
   heartModule.setAttribute("role", "link");
@@ -2932,7 +2805,7 @@ function bindNotificationStrip() {
   strip.addEventListener("mouseenter", () => {
     clearTimeout(tooltipHideTimer);
     const rect = strip.getBoundingClientRect();
-    Promise.resolve(window.winplate?.showTooltip?.({
+    window.winplate.showTooltip({
       anchor: {
         x: rect.left,
         y: rect.top,
@@ -2944,16 +2817,14 @@ function bindNotificationStrip() {
         type: "notifications",
         digest: notificationDigest
       }
-    })).catch(() => {});
+    });
   });
   strip.addEventListener("mouseleave", () => {
-    tooltipHideTimer = setTimeout(() => {
-      Promise.resolve(window.winplate?.hideTooltip?.()).catch(() => {});
-    }, 80);
+    tooltipHideTimer = setTimeout(() => window.winplate.hideTooltip(), 80);
   });
-  strip.addEventListener("click", (event) => {
+  strip.addEventListener("click", async (event) => {
     event.stopPropagation();
-    Promise.resolve(window.winplate?.showMainWindow?.("Notifications")).catch(() => {});
+    window.winplate.showMainWindow("Notifications");
   });
 }
 
@@ -4957,16 +4828,16 @@ function renderMain() {
   appRoot.innerHTML = `
     <div class="main-window-shell shell-sidebar-${shellSidebarState}">
       <header class="app-titlebar">
-        <div class="titlebar-brand"><img src="../../assets/icon.png" alt="" draggable="false"></div>
+        <div class="titlebar-brand"><img src="../../assets/icon.png" alt=""></div>
         <div class="titlebar-drag-region" aria-hidden="true"></div>
-        <div class="titlebar-weather no-drag" id="titlebar-weather">${titlebarWeatherContent()}</div>
-        <div class="titlebar-clock no-drag">
+        <div class="titlebar-weather" id="titlebar-weather">${titlebarWeatherContent()}</div>
+        <div class="titlebar-clock">
           <time class="system-clock" id="system-clock">
             <span class="system-date"></span>
             <span class="system-time"></span>
           </time>
         </div>
-        <div class="window-controls no-drag">
+        <div class="window-controls">
           <button id="window-minimize" aria-label="最小化"><span></span></button>
           <button id="window-maximize" aria-label="${mainWindowMaximized ? "还原" : "最大化"}"><span class="${mainWindowMaximized ? "restore-icon" : ""}"></span></button>
           <button id="window-close" class="close" aria-label="关闭"><span></span></button>
@@ -5051,11 +4922,7 @@ function renderMain() {
     const githubUrlButton = event.target.closest("[data-open-github-url]");
     if (githubUrlButton && pageContent.contains(githubUrlButton)) {
       const url = githubUrlButton.dataset.openGithubUrl;
-      if (url) {
-        Promise.resolve(window.winplate?.openGithubProfile?.(url)).catch((error) => {
-          console.warn("Failed to open GitHub profile:", error?.message || error);
-        });
-      }
+      if (url) window.winplate.openGithubProfile(url);
       return;
     }
     const contributionMonthButton = event.target.closest("[data-contribution-month]");
@@ -5117,25 +4984,7 @@ function renderMain() {
   bindHealthControls();
   bindNotificationPreviewCards();
   mountWeatherEffects(appRoot);
-  const titlebarDragRegion = document.querySelector(".titlebar-drag-region");
-  const titlebar = document.querySelector(".app-titlebar");
-  bindTauriDragRegion(titlebarDragRegion);
-  bindTauriDragRegion(titlebar);
-  if (titlebar && titlebar.dataset?.tauriDblclickBound !== "true") {
-    titlebar.dataset.tauriDblclickBound = "true";
-    titlebar.addEventListener("dblclick", async (event) => {
-      if (event.defaultPrevented || isTauriDragExcludedTarget(event.target)) return;
-      try {
-        mainWindowMaximized = await window.winplate?.toggleMaximizeWindow?.();
-        updateMaximizeButton();
-      } catch (error) {
-        console.warn("Failed to toggle maximize window:", error?.message || error);
-      }
-    });
-  }
-  document.querySelector("#window-minimize")?.addEventListener("click", () => (
-    Promise.resolve(window.winplate?.minimizeWindow?.()).catch(() => {})
-  ));
+  document.querySelector("#window-minimize")?.addEventListener("click", () => window.winplate.minimizeWindow());
   document.querySelector("#sidebar-toggle")?.addEventListener("click", () => {
     sidebarCollapsed = !sidebarCollapsed;
     const workspace = document.querySelector(".workspace");
@@ -5149,16 +4998,10 @@ function renderMain() {
     toggle.dataset.tooltip = sidebarCollapsed ? "展开边栏" : "关闭边栏";
   });
   document.querySelector("#window-maximize")?.addEventListener("click", async () => {
-    try {
-      mainWindowMaximized = await window.winplate?.toggleMaximizeWindow?.();
-      updateMaximizeButton();
-    } catch (error) {
-      console.warn("Failed to toggle maximize window:", error?.message || error);
-    }
+    mainWindowMaximized = await window.winplate.toggleMaximizeWindow();
+    updateMaximizeButton();
   });
-  document.querySelector("#window-close")?.addEventListener("click", () => (
-    Promise.resolve(window.winplate?.closeWindow?.()).catch(() => {})
-  ));
+  document.querySelector("#window-close")?.addEventListener("click", () => window.winplate.closeWindow());
   startSystemClock();
 }
 
@@ -5298,8 +5141,8 @@ function updateFloatingStatusDom(moduleIds = null) {
   const codex = statusData.codex || mockStatus.codex;
   const codexQuota = codexCapsuleQuota(codex);
   template.innerHTML = `
-    <main class="floating-shell" id="floating-shell"${!floatingDocked && !floatingPinned ? " data-drag-region" : ""} aria-label="WinPlate status">
-      <section class="status-capsule"${!floatingDocked && !floatingPinned ? " data-drag-region" : ""}>
+    <main class="floating-shell" id="floating-shell" aria-label="WinPlate status">
+      <section class="status-capsule">
         <div class="status-layout">
           <div class="status-group app-status">
             <div class="module interactive-module github-module no-drag" id="github-module" data-module-id="github" ${moduleHealthAttributes("github")} ${moduleEnabled("github") ? "" : "hidden"} role="link" tabindex="0" aria-label="Open GitHub section">
@@ -5344,8 +5187,6 @@ function updateFloatingStatusDom(moduleIds = null) {
   } else {
     syncDomNode(shell, desiredShell);
   }
-  syncFloatingDragRegion();
-  bindTauriDragRegion(shell, { canDrag: () => !floatingDocked && !floatingPinned });
   updateProgressBars(shell);
   bindAvatarFallbacks(shell);
   bindNotificationStrip();
@@ -5559,7 +5400,7 @@ function bindMailControls() {
         showRefreshNotice("success", "邮件已全部标为已读", "收件箱未读邮件已同步为已读。");
         hydrateNotifications().then(() => {
           updateCurrentViewDom("notifications");
-        }).catch(() => {});
+        });
       } catch (error) {
         const message = error.message || "全部已读失败";
         showRefreshNotice("error", "全部已读失败", message);
@@ -5577,17 +5418,14 @@ function bindMailControls() {
     try {
       updateMainStatusDom();
       const refreshed = await withRendererRefreshTimeout((async () => {
-        if (!window.winplate?.refreshMailOutline) {
-          throw new Error("邮件刷新接口不可用");
-        }
-        const outline = await window.winplate.refreshMailOutline();
+        const outline = await refreshLocalJson("/api/mail/refresh", "邮件刷新");
         return { outline };
       })(), "邮件刷新");
       mailOutline = refreshed.outline;
       showRefreshNotice("success", "邮件刷新成功", "邮件大纲已更新。");
       hydrateNotifications().then(() => {
         updateCurrentViewDom("notifications");
-      }).catch(() => {});
+      });
     } catch (error) {
       const message = error.message || "邮件刷新失败";
       mailOutline = {
@@ -6392,7 +6230,7 @@ async function loadWeatherAlerts(load) {
 }
 
 async function hydrateMail(options = {}) {
-  if (view !== "main") return;
+  if (view === "tooltip") return;
   const force = Boolean(options?.force);
   try {
     mailSettings = await window.winplate.getMailSettings();
@@ -6405,23 +6243,6 @@ async function hydrateMail(options = {}) {
       availability: "unavailable",
       error: error.message || "邮件大纲读取失败"
     };
-  }
-}
-
-async function hydrateFloatingMailUnreadCount() {
-  if (view !== "floating" || !window.winplate?.getMailUnreadCount) return;
-  try {
-    const payload = await window.winplate.getMailUnreadCount();
-    if (!payload || typeof payload !== "object") return;
-    const hasCount = payload.unreadCount !== null && payload.unreadCount !== undefined && payload.unreadCount !== "";
-    const nextCount = hasCount ? Math.max(0, Math.floor(Number(payload.unreadCount))) : null;
-    mailOutline = {
-      ...mailOutline,
-      availability: payload.availability || mailOutline.availability,
-      unreadCount: nextCount === null || Number.isFinite(nextCount) ? nextCount : mailOutline.unreadCount
-    };
-  } catch (error) {
-    console.warn("Floating unread mail count unavailable:", error?.message || error);
   }
 }
 
@@ -6441,11 +6262,7 @@ function changeGithubContributionMonth(direction) {
 function bindGithubControls() {
   revealSelectedGithubMonth();
   document.querySelectorAll("[data-open-github]").forEach((button) => {
-    button.onclick = () => (
-      Promise.resolve(window.winplate?.openGithubProfile?.(statusData.github.profileUrl)).catch((error) => {
-        console.warn("Failed to open GitHub profile:", error?.message || error);
-      })
-    );
+    button.onclick = () => window.winplate.openGithubProfile(statusData.github.profileUrl);
   });
   const months = githubContributionMonths(normalizeGithub(statusData.github));
   const selectedMonth = months.find((month) => month.key === selectedContributionMonth) || months.at(-1);
@@ -6522,8 +6339,7 @@ async function refreshBackendStatus({ force = false } = {}) {
   let selectedWeather = null;
   const selectedLocation = selectedWeatherLocationOption();
   if (
-    (typeof view === "undefined" || view === "main")
-    && moduleEnabled("weather")
+    moduleEnabled("weather")
     && selectedLocation.id !== "auto"
     && weatherLocationLastSyncedPreference !== selectedLocation.id
   ) {
@@ -6546,10 +6362,9 @@ async function refreshBackendStatus({ force = false } = {}) {
       forcedWeather = selectedWeather;
     } else {
       try {
-        if (!window.winplate?.refreshWeather) {
-          throw new Error("天气刷新接口不可用");
-        }
-        forcedWeather = await window.winplate.refreshWeather();
+        forcedWeather = window.winplate.refreshWeather
+          ? await window.winplate.refreshWeather()
+          : await refreshLocalJson("/api/weather/refresh", "天气刷新");
       } catch (error) {
         refreshError = error;
         console.warn("Forced weather refresh failed; falling back to status:", error.message);
@@ -6610,15 +6425,11 @@ async function refreshGithubData({ force = false } = {}) {
     selectedContributionDate = null;
     selectedContributionRepository = null;
   }
-  let github;
-  if (force) {
-    if (!window.winplate?.refreshGithub) {
-      throw new Error("GitHub 刷新接口不可用");
-    }
-    github = await window.winplate.refreshGithub();
-  } else {
-    github = (await window.winplate.getStatus()).github;
-  }
+  const github = force
+    ? (window.winplate.refreshGithub
+      ? await window.winplate.refreshGithub()
+      : await refreshLocalJson("/api/github/refresh", "GitHub 刷新"))
+    : (await window.winplate.getStatus()).github;
   statusData.github = normalizeGithub({
     ...github,
     availability: github?.availability || (github?.source === "github" ? "live" : undefined),
@@ -6731,12 +6542,6 @@ async function refreshAntigravityData({ force = false } = {}) {
 }
 
 async function refreshMailData({ force = false } = {}) {
-  if (view === "floating") {
-    await hydrateFloatingMailUnreadCount();
-    updateCurrentViewDom("mail");
-    return mailOutline;
-  }
-  if (view !== "main") return mailOutline;
   // Unlike the other status modules, the non-forced mail endpoint intentionally
   // returns its SQLite outline cache. A scheduled mail refresh must therefore
   // use the IMAP refresh endpoint too; otherwise new messages appear only
@@ -6745,7 +6550,7 @@ async function refreshMailData({ force = false } = {}) {
   updateCurrentViewDom("mail");
   hydrateNotifications({ force }).then(() => {
     updateCurrentViewDom("notifications");
-  }).catch(() => {});
+  });
   if (mailOutline.availability === "unavailable") {
     throw new Error(mailOutline.error || "邮件服务不可用");
   }
@@ -7027,8 +6832,6 @@ Promise.all([hydrateAppearanceSettings(), hydrateQWeatherUsage()]).then(async ()
   if (view === "main") renderMain();
   await refreshController.start();
   return refreshStatus();
-}).catch((error) => {
-  console.warn("Startup hydration failed:", error?.message || error);
 });
 if (view !== "tooltip") {
   if (view === "floating") {
@@ -7037,11 +6840,6 @@ if (view !== "tooltip") {
       if (nextDocked === floatingDocked) return;
       floatingDocked = nextDocked;
       renderFloating();
-      if (floatingDocked) {
-        hydrateFloatingMailUnreadCount().then(() => {
-          if (floatingDocked) renderDockedFloating();
-        }).catch(() => {});
-      }
     });
   }
   window.winplate?.onNotificationDigestUpdated?.((digest) => {
@@ -7049,26 +6847,12 @@ if (view !== "tooltip") {
     updateCurrentViewDom("notifications");
   });
   window.winplate?.onStatusRefresh?.((payload) => {
-    if (view === "floating" && (payload?.mail || payload?.unreadCount !== undefined)) {
-      const incomingMail = payload.mail && typeof payload.mail === "object" ? payload.mail : payload;
-      const hasCount = incomingMail.unreadCount !== null && incomingMail.unreadCount !== undefined && incomingMail.unreadCount !== "";
-      const nextCount = hasCount ? Math.max(0, Math.floor(Number(incomingMail.unreadCount))) : null;
-      mailOutline = {
-        ...mailOutline,
-        availability: incomingMail.availability || mailOutline.availability,
-        unreadCount: nextCount === null || Number.isFinite(nextCount) ? nextCount : mailOutline.unreadCount
-      };
-      if (floatingDocked) renderDockedFloating();
-    }
     if (payload?.weather) {
       if (weatherRequests.pending) return;
       weatherUpdateVersion += 1;
       statusData.weather = { ...mockStatus.weather, ...payload.weather };
       updateCurrentViewDom("weather");
       scheduleDesktopStatusPublish();
-      return;
-    }
-    if (payload && typeof payload === "object" && payload.mail && !payload.refresh && Object.keys(payload).length === 1) {
       return;
     }
     refreshStatus().catch(() => {});
@@ -7095,12 +6879,12 @@ if (view !== "tooltip") {
   });
 } else {
   renderTooltip();
-  window.winplate?.onTooltipUpdate?.(renderTooltip);
+  window.winplate.onTooltipUpdate(renderTooltip);
 }
 
-if (view === "main") {
-  window.winplate?.onNavigate?.(async (payload) => {
-    const navigation = applyNavigationPayload(payload);
+window.winplate.onNavigate(async (payload) => {
+  const navigation = applyNavigationPayload(payload);
+  if (view === "main") {
     renderMain();
     if (navigation.section === "Mail" && navigation.moduleId === "mail" && navigation.sourceId) {
       await openMailDetail(navigation.sourceId);
@@ -7114,16 +6898,10 @@ if (view === "main") {
         updateMainStatusDom();
       }
     }
-  });
+  }
+});
 
-  window.winplate?.onMaximizedChange?.((value) => {
-    mainWindowMaximized = value;
-    updateMaximizeButton();
-  });
-}
-
-if (["main", "floating", "tooltip"].includes(view)) {
-  Promise.resolve(window.winplate?.notifyWindowReady?.()).catch((error) => {
-    console.warn("Window ready notification failed:", error?.message || error);
-  });
-}
+window.winplate.onMaximizedChange((value) => {
+  mainWindowMaximized = value;
+  updateMaximizeButton();
+});

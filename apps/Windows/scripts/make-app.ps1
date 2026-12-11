@@ -10,20 +10,10 @@ Set-StrictMode -Version Latest
 
 $windowsRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
 $repositoryRoot = [System.IO.Path]::GetFullPath((Join-Path $windowsRoot "..\.."))
-$tauriRoot = Join-Path $windowsRoot "src-tauri"
-$cargoTargetRoot = if ($env:CARGO_TARGET_DIR) {
-    $env:CARGO_TARGET_DIR
-} else {
-    Join-Path $repositoryRoot "target"
-}
-$bundleDirectories = @(
-    (Join-Path $cargoTargetRoot "release\bundle\nsis"),
-    (Join-Path $tauriRoot "target\release\bundle\nsis")
-) | Select-Object -Unique
-$installedExecutable = Join-Path $env:LOCALAPPDATA "WinPlate\winplate-desktop.exe"
-$legacyElectronExecutable = Join-Path $env:LOCALAPPDATA "Programs\WinPlate\WinPlate.exe"
-$legacyBackendExecutable = Join-Path $env:LOCALAPPDATA "Programs\WinPlate\resources\backend\bin\winplate-backend.exe"
-$legacyPythonExecutable = Join-Path $env:LOCALAPPDATA "Programs\WinPlate\resources\python\python.exe"
+$distributionRoot = Join-Path $windowsRoot "dist"
+$installedExecutable = Join-Path $env:LOCALAPPDATA "Programs\WinPlate\WinPlate.exe"
+$installedBackendExecutable = Join-Path $env:LOCALAPPDATA "Programs\WinPlate\resources\backend\bin\winplate-backend.exe"
+$installedPythonExecutable = Join-Path $env:LOCALAPPDATA "Programs\WinPlate\resources\python\python.exe"
 $startMenuShortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\WinPlate.lnk"
 $desktopShortcut = Join-Path ([Environment]::GetFolderPath("Desktop")) "WinPlate.lnk"
 
@@ -41,13 +31,8 @@ function Stop-ExistingWinPlate {
         $executablePath = [string]$_.ExecutablePath
         $commandLine = [string]$_.CommandLine
         ($executablePath -and $executablePath.Equals($installedExecutable, [StringComparison]::OrdinalIgnoreCase)) -or
-        ($executablePath -and $executablePath.Equals($legacyElectronExecutable, [StringComparison]::OrdinalIgnoreCase)) -or
-        ($executablePath -and $executablePath.Equals($legacyBackendExecutable, [StringComparison]::OrdinalIgnoreCase)) -or
-        ($executablePath -and $executablePath.Equals($legacyPythonExecutable, [StringComparison]::OrdinalIgnoreCase)) -or
-        (
-            $_.Name -ieq "winplate-desktop.exe" -and
-            $executablePath.IndexOf($normalizedRepositoryRoot, [StringComparison]::OrdinalIgnoreCase) -ge 0
-        ) -or
+        ($executablePath -and $executablePath.Equals($installedBackendExecutable, [StringComparison]::OrdinalIgnoreCase)) -or
+        ($executablePath -and $executablePath.Equals($installedPythonExecutable, [StringComparison]::OrdinalIgnoreCase)) -or
         (
             $_.Name -ieq "electron.exe" -and
             $commandLine.IndexOf($normalizedRepositoryRoot, [StringComparison]::OrdinalIgnoreCase) -ge 0
@@ -71,26 +56,20 @@ try {
     if (-not $SkipTests) {
         Invoke-Npm run windows:test
     }
-    Push-Location $tauriRoot
-    try {
-        & cargo tauri build --bundles nsis
-        if ($LASTEXITCODE -ne 0) {
-            throw "Tauri NSIS build failed with exit code $LASTEXITCODE."
-        }
-    } finally {
-        Pop-Location
+    & (Join-Path $PSScriptRoot "build-backend.ps1")
+    if ($LASTEXITCODE -ne 0) {
+        throw "The standalone backend build failed."
     }
+    Invoke-Npm run dist --workspace "@winplate/windows-electron"
 } finally {
     Pop-Location
 }
 
-$installer = $bundleDirectories |
-    Where-Object { Test-Path -LiteralPath $_ -PathType Container } |
-    ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter "WinPlate_*_*-setup.exe" -File } |
+$installer = Get-ChildItem -LiteralPath $distributionRoot -Filter "WinPlate-Setup-*.exe" -File |
     Sort-Object LastWriteTimeUtc -Descending |
     Select-Object -First 1
 if ($null -eq $installer) {
-    throw "The WinPlate NSIS installer was not created below: $($bundleDirectories -join ', ')"
+    throw "The WinPlate installer was not created below $distributionRoot"
 }
 
 if (-not $SkipInstall) {
@@ -105,63 +84,52 @@ if (-not $SkipInstall) {
 
     if (-not $SkipLaunch) {
         Start-Process -FilePath $installedExecutable | Out-Null
-        $apiReady = $false
-        $healthSyncReady = $false
+        $ready = $false
         for ($attempt = 0; $attempt -lt 80; $attempt += 1) {
-            if (-not $apiReady) {
-                try {
-                    $health = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/health" -TimeoutSec 1
-                    if ($health.status -eq "ok") {
-                        $apiReady = $true
-                    }
-                } catch {
+            try {
+                $health = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/health" -TimeoutSec 1
+                if ($health.status -eq "ok") {
+                    $ready = $true
+                    break
                 }
+            } catch {
+                Start-Sleep -Milliseconds 250
             }
-            if (-not $healthSyncReady) {
-                try {
-                    $healthSync = Invoke-RestMethod -Uri "http://127.0.0.1:8766/health" -TimeoutSec 1
-                    if ($healthSync) {
-                        $healthSyncReady = $true
-                    }
-                } catch {
-                }
-            }
-            if ($apiReady -and $healthSyncReady) {
-                break
-            }
-            Start-Sleep -Milliseconds 250
         }
-        if (-not $apiReady) {
-            throw "Installed WinPlate launched, but its loopback API on 127.0.0.1:8765 did not become healthy."
+        if (-not $ready) {
+            throw "Installed WinPlate launched, but its local API did not become healthy."
         }
-        if (-not $healthSyncReady) {
-            throw "Installed WinPlate launched, but its Health sync listener on 127.0.0.1:8766 did not become healthy."
-        }
-
         $installedProcesses = Get-CimInstance Win32_Process | Where-Object {
             $executablePath = [string]$_.ExecutablePath
-            $executablePath -and $executablePath.Equals($installedExecutable, [StringComparison]::OrdinalIgnoreCase)
+            $executablePath -and (
+                $executablePath.Equals($installedExecutable, [StringComparison]::OrdinalIgnoreCase) -or
+                $executablePath.Equals($installedBackendExecutable, [StringComparison]::OrdinalIgnoreCase)
+            )
         }
-        if (-not $installedProcesses) {
-            throw "The canonical installed WinPlate process is not running at $installedExecutable."
+        $runningPaths = @($installedProcesses | ForEach-Object { [string]$_.ExecutablePath })
+        if (-not ($runningPaths -contains $installedExecutable)) {
+            throw "The canonical installed WinPlate process is not running."
         }
-
-        $apiConnection = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue |
+        $backendConnection = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue |
             Select-Object -First 1
-        $apiProcess = if ($apiConnection) {
-            Get-CimInstance Win32_Process -Filter "ProcessId = $($apiConnection.OwningProcess)"
+        $backendProcess = if ($backendConnection) {
+            Get-CimInstance Win32_Process -Filter "ProcessId = $($backendConnection.OwningProcess)"
         }
-        $apiProcessPath = if ($apiProcess) { [string]$apiProcess.ExecutablePath } else { "" }
-        if (-not $apiProcessPath.Equals($installedExecutable, [StringComparison]::OrdinalIgnoreCase)) {
-            throw "Expected $installedExecutable to own 127.0.0.1:8765, found '$apiProcessPath'."
+        $backendCommandLine = [string]$backendProcess.CommandLine
+        $backendPath = [string]$backendProcess.ExecutablePath
+        $backendRunning = $backendPath.Equals($installedBackendExecutable, [StringComparison]::OrdinalIgnoreCase)
+        $bundledPythonRunning = $backendPath.Equals($installedPythonExecutable, [StringComparison]::OrdinalIgnoreCase) -or
+            $backendCommandLine.IndexOf("resources\python\python.exe", [StringComparison]::OrdinalIgnoreCase) -ge 0
+        if (-not ($backendRunning -or $bundledPythonRunning)) {
+            throw "The installed WinPlate backend process is not running (neither the standalone backend nor bundled Python was found)."
         }
     }
 
     if (-not (Test-Path -LiteralPath $startMenuShortcut -PathType Leaf)) {
-        throw "The WinPlate Start menu shortcut was not created at $startMenuShortcut."
+        throw "The WinPlate Start menu shortcut was not created."
     }
     if (-not (Test-Path -LiteralPath $desktopShortcut -PathType Leaf)) {
-        throw "The WinPlate desktop shortcut was not created at $desktopShortcut."
+        throw "The WinPlate desktop shortcut was not created."
     }
 }
 

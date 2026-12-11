@@ -12,19 +12,11 @@ updates:
       development-toolchain:
         dependency-type: development
         patterns:
-          - "jsdom"
-
-  - package-ecosystem: cargo
-    directory: "/"
-    schedule:
-      interval: weekly
-      day: monday
-    open-pull-requests-limit: 8
-    groups:
-      rust-dependencies:
-        applies-to: version-updates
-        patterns:
-          - "*"
+          - "electron"
+          - "electron-builder"
+          - "js-yaml"
+          - "plist"
+          - "@xmldom/*"
 
   - package-ecosystem: pip
     directory: "/backend/local-api"
@@ -35,3 +27,8 @@ updates:
     groups:
       backend-runtime:
         dependency-type: production
+        exclude-patterns:
+          - "pyinstaller"
+      backend-build:
+        patterns:
+          - "pyinstaller"
