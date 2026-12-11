@@ -25,7 +25,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ed25519-dalek = { version = "3.0", features = ["pem", "pkcs8"] }
 pkcs8 = { version = "0.11", features = ["pem"] }
-windows = "0.62"
+windows = "0.101"
 html-escape = "0.3"
 mail-parser = "1.0"
 imap = "3.0.0-alpha.15"
