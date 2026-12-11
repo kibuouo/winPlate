@@ -17,8 +17,8 @@ pub use db::{Database, CURRENT_SCHEMA_VERSION};
 pub use error::LocalApiError;
 pub use github::{GitHubHttpTransport, GitHubService, ReqwestGitHubTransport};
 pub use http_router::{
-    bind_local_listener, build_router, resolve_backend_port, resolve_backend_port_from,
-    serve_router, DEFAULT_BACKEND_PORT,
+    bind_local_listener, build_router, build_router_for_port, resolve_backend_port,
+    resolve_backend_port_from, serve_router, serve_router_with_shutdown, DEFAULT_BACKEND_PORT,
 };
 pub use mail::{
     ImapMailTransport, MailConfig, MailMarkAllReadResponse, MailMarkUnreadResponse,

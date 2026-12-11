@@ -64,7 +64,6 @@ button { font: inherit; }
   border-radius: 28px;
   backdrop-filter: blur(24px);
   transition: filter 160ms ease, border-color 160ms ease;
-  -webkit-app-region: drag;
 }
 
 .status-capsule:hover {
@@ -94,10 +93,10 @@ html[data-theme="light"] .status-capsule {
 }
 
 .floating-body-docked .docked-capsule {
-  -webkit-app-region: no-drag;
+  touch-action: auto;
 }
 
-[data-tauri-drag-region] {
+[data-drag-region] {
   touch-action: none;
 }
 
@@ -377,7 +376,7 @@ html[data-theme="light"] .docked-capsule .restore-capsule-button {
   background: rgba(15, 23, 42, .035);
 }
 
-.no-drag, .no-drag * { -webkit-app-region: no-drag; }
+.no-drag, .no-drag * { touch-action: auto; }
 .status-layout {
   flex: 1;
   min-width: 0;

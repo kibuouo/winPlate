@@ -31,8 +31,9 @@ pub use paths::{
 pub use service_settings::{
     capture_process_service_env, read_service_settings, read_service_settings_with_report,
     read_windows_service_environment, service_settings_file_exists, write_service_settings,
-    write_service_settings_with, DecryptFailureReason, PublicServiceSettings, SecretField,
+    write_service_settings_clearing, write_service_settings_with,
+    write_service_settings_with_options, DecryptFailureReason, PublicServiceSettings, SecretField,
     ServiceSettings, ServiceSettingsManager, ServiceSettingsPatch, ServiceSettingsReadReport,
-    ServiceSettingsStartupReport, UndecryptableSecret, SERVICE_ENVIRONMENT_NAMES,
-    SERVICE_SETTINGS_VERSION,
+    ServiceSettingsSecretClear, ServiceSettingsStartupReport, UndecryptableSecret,
+    SERVICE_ENVIRONMENT_NAMES, SERVICE_SETTINGS_VERSION,
 };

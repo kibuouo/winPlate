@@ -104,6 +104,80 @@ impl SecretField {
             Self::QqMailAuthCode => settings.qq_mail_auth_code = value,
         }
     }
+
+    fn patch_value(self, patch: &ServiceSettingsPatch) -> Option<&str> {
+        match self {
+            Self::QWeatherApiKey => patch.qweather_api_key.as_deref(),
+            Self::QWeatherPrivateKey => patch.qweather_private_key.as_deref(),
+            Self::DeepSeekApiKey => patch.deepseek_api_key.as_deref(),
+            Self::GitHubToken => patch.github_token.as_deref(),
+            Self::QqMailAuthCode => patch.qq_mail_auth_code.as_deref(),
+        }
+    }
+}
+
+/// Explicit opt-in flags for clearing previously persisted DPAPI secrets when saving settings.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceSettingsSecretClear {
+    pub qweather_api_key: bool,
+    pub qweather_private_key: bool,
+    pub deepseek_api_key: bool,
+    pub github_token: bool,
+    pub qq_mail_auth_code: bool,
+}
+
+impl ServiceSettingsSecretClear {
+    /// Marks all QWeather credentials (`qweatherApiKey` and `qweatherPrivateKey`) to be cleared.
+    pub const fn qweather_secrets() -> Self {
+        Self {
+            qweather_api_key: true,
+            qweather_private_key: true,
+            deepseek_api_key: false,
+            github_token: false,
+            qq_mail_auth_code: false,
+        }
+    }
+
+    /// Marks the DeepSeek API key (`deepseekApiKey`) to be cleared.
+    pub const fn deepseek_api_key() -> Self {
+        Self {
+            qweather_api_key: false,
+            qweather_private_key: false,
+            deepseek_api_key: true,
+            github_token: false,
+            qq_mail_auth_code: false,
+        }
+    }
+
+    /// Returns `true` if `field` is marked for explicit clearing.
+    pub const fn is_cleared(self, field: SecretField) -> bool {
+        match field {
+            SecretField::QWeatherApiKey => self.qweather_api_key,
+            SecretField::QWeatherPrivateKey => self.qweather_private_key,
+            SecretField::DeepSeekApiKey => self.deepseek_api_key,
+            SecretField::GitHubToken => self.github_token,
+            SecretField::QqMailAuthCode => self.qq_mail_auth_code,
+        }
+    }
+
+    /// Returns `true` if any secret field is marked for clearing.
+    pub const fn any(self) -> bool {
+        self.qweather_api_key
+            || self.qweather_private_key
+            || self.deepseek_api_key
+            || self.github_token
+            || self.qq_mail_auth_code
+    }
+
+    fn set_field(&mut self, field: SecretField, cleared: bool) {
+        match field {
+            SecretField::QWeatherApiKey => self.qweather_api_key = cleared,
+            SecretField::QWeatherPrivateKey => self.qweather_private_key = cleared,
+            SecretField::DeepSeekApiKey => self.deepseek_api_key = cleared,
+            SecretField::GitHubToken => self.github_token = cleared,
+            SecretField::QqMailAuthCode => self.qq_mail_auth_code = cleared,
+        }
+    }
 }
 
 /// Complete resolved service configuration (secrets + non-secret endpoints).
@@ -510,6 +584,15 @@ impl ServiceSettings {
             .iter()
             .any(|field| !field.get(self).is_empty())
     }
+
+    /// Clears any secret fields selected by `clear` in place.
+    pub fn clear_secrets(&mut self, clear: ServiceSettingsSecretClear) {
+        for field in SecretField::ALL {
+            if clear.is_cleared(field) {
+                field.set(self, String::new());
+            }
+        }
+    }
 }
 
 fn trim_or_fallback(value: &str, fallback: &str) -> String {
@@ -685,7 +768,22 @@ pub fn write_service_settings(
     data_dir: &Path,
     value: &ServiceSettings,
 ) -> Result<ServiceSettings, SettingsError> {
-    write_service_settings_with(data_dir, value, &WindowsDpapiProtector)
+    write_service_settings_with_options(
+        data_dir,
+        value,
+        ServiceSettingsSecretClear::default(),
+        &WindowsDpapiProtector,
+    )
+}
+
+/// Persist `service-settings.json` using native Windows DPAPI while explicitly clearing any
+/// secret fields selected in `clear`.
+pub fn write_service_settings_clearing(
+    data_dir: &Path,
+    value: &ServiceSettings,
+    clear: ServiceSettingsSecretClear,
+) -> Result<ServiceSettings, SettingsError> {
+    write_service_settings_with_options(data_dir, value, clear, &WindowsDpapiProtector)
 }
 
 /// Persist `service-settings.json` atomically using `protector`.
@@ -698,10 +796,27 @@ pub fn write_service_settings_with(
     value: &ServiceSettings,
     protector: &dyn SecretProtector,
 ) -> Result<ServiceSettings, SettingsError> {
+    write_service_settings_with_options(
+        data_dir,
+        value,
+        ServiceSettingsSecretClear::default(),
+        protector,
+    )
+}
+
+/// Persist `service-settings.json` atomically using `protector`, wiping any persisted
+/// ciphertext for secret fields marked in `clear`.
+pub fn write_service_settings_with_options(
+    data_dir: &Path,
+    value: &ServiceSettings,
+    clear: ServiceSettingsSecretClear,
+    protector: &dyn SecretProtector,
+) -> Result<ServiceSettings, SettingsError> {
     let target = service_settings_path(data_dir);
     serialize_path_write(&target, || {
         let preserved = encrypted_secrets_to_preserve(&target)?;
-        let settings = value.normalized();
+        let mut settings = value.normalized();
+        settings.clear_secrets(clear);
 
         if settings.has_any_secret() && !protector.is_available() {
             return Err(DpapiError::Unavailable.into());
@@ -709,6 +824,9 @@ pub fn write_service_settings_with(
 
         let mut encrypted_map = Map::new();
         for field in SecretField::ALL {
+            if clear.is_cleared(field) {
+                continue;
+            }
             let key = field.json_key();
             let plaintext = field.get(&settings);
             if !plaintext.is_empty() {
@@ -911,7 +1029,7 @@ pub fn read_windows_service_environment() -> Result<BTreeMap<String, String>, Se
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
             w!("Environment"),
-            0,
+            None,
             KEY_READ,
             &mut raw_hkey,
         )
@@ -1221,6 +1339,16 @@ impl ServiceSettingsManager {
         &self,
         patch: &ServiceSettingsPatch,
     ) -> Result<PublicServiceSettings, SettingsError> {
+        self.persist_patch_with_clear(patch, ServiceSettingsSecretClear::default())
+    }
+
+    /// Merge `patch` onto stored settings while explicitly wiping any secrets marked in `clear`
+    /// that are not replaced by a non-empty value in `patch`.
+    pub fn persist_patch_with_clear(
+        &self,
+        patch: &ServiceSettingsPatch,
+        clear: ServiceSettingsSecretClear,
+    ) -> Result<PublicServiceSettings, SettingsError> {
         let _guard = self
             .op_lock
             .lock()
@@ -1234,7 +1362,7 @@ impl ServiceSettingsManager {
             (state.stored.clone(), state.startup_load_failed)
         };
 
-        let current_stored = if should_reload {
+        let mut current_stored = if should_reload {
             let reloaded =
                 read_service_settings_with_report(self.paths.data_dir(), self.protector.as_ref())?;
             reloaded.settings
@@ -1242,9 +1370,24 @@ impl ServiceSettingsManager {
             base_stored
         };
 
+        let mut effective_clear = clear;
+        for field in SecretField::ALL {
+            if field
+                .patch_value(patch)
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                effective_clear.set_field(field, false);
+            }
+        }
+
+        current_stored.clear_secrets(effective_clear);
         let merged = patch.apply_to(&current_stored);
-        let written =
-            write_service_settings_with(self.paths.data_dir(), &merged, self.protector.as_ref())?;
+        let written = write_service_settings_with_options(
+            self.paths.data_dir(),
+            &merged,
+            effective_clear,
+            self.protector.as_ref(),
+        )?;
 
         let mut state = self
             .state
@@ -1253,8 +1396,26 @@ impl ServiceSettingsManager {
         state.stored = written;
         state.startup_load_failed = false;
         state.migration_pending = false;
-        clear_resolved_fallbacks(&mut state, patch);
+        clear_resolved_fallbacks(&mut state, patch, effective_clear);
         Ok(self.compute_effective_locked(&state).to_public())
+    }
+
+    /// Explicitly wipe the selected persisted secret fields from both memory and disk.
+    pub fn clear_secrets(
+        &self,
+        clear: ServiceSettingsSecretClear,
+    ) -> Result<PublicServiceSettings, SettingsError> {
+        self.persist_patch_with_clear(&ServiceSettingsPatch::default(), clear)
+    }
+
+    /// Explicitly wipe stored QWeather credentials (`qweatherApiKey` and `qweatherPrivateKey`).
+    pub fn clear_qweather_secrets(&self) -> Result<PublicServiceSettings, SettingsError> {
+        self.clear_secrets(ServiceSettingsSecretClear::qweather_secrets())
+    }
+
+    /// Explicitly wipe the stored DeepSeek API key (`deepseekApiKey`).
+    pub fn clear_deepseek_api_key(&self) -> Result<PublicServiceSettings, SettingsError> {
+        self.clear_secrets(ServiceSettingsSecretClear::deepseek_api_key())
     }
 
     fn compute_effective_locked(&self, state: &ManagerState) -> ServiceSettings {
@@ -1272,16 +1433,16 @@ impl ServiceSettingsManager {
     }
 }
 
-fn clear_resolved_fallbacks(state: &mut ManagerState, patch: &ServiceSettingsPatch) {
-    let checks = [
-        (SecretField::QWeatherApiKey, &patch.qweather_api_key),
-        (SecretField::QWeatherPrivateKey, &patch.qweather_private_key),
-        (SecretField::DeepSeekApiKey, &patch.deepseek_api_key),
-        (SecretField::GitHubToken, &patch.github_token),
-        (SecretField::QqMailAuthCode, &patch.qq_mail_auth_code),
-    ];
-    for (field, patched) in checks {
-        if patched.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+fn clear_resolved_fallbacks(
+    state: &mut ManagerState,
+    patch: &ServiceSettingsPatch,
+    cleared: ServiceSettingsSecretClear,
+) {
+    for field in SecretField::ALL {
+        let replaced = field
+            .patch_value(patch)
+            .is_some_and(|v| !v.trim().is_empty());
+        if replaced || cleared.is_cleared(field) {
             state.legacy_fallback_overrides.remove(field.env_key());
             state
                 .last_undecryptable
@@ -1782,5 +1943,132 @@ mod tests {
             manager.effective_settings().deepseek_api_key,
             initial.deepseek_api_key
         );
+    }
+
+    #[test]
+    fn explicit_secret_clearing_wipes_target_secrets_while_preserving_others() {
+        let dir = TestTempDir::new("service-settings-clear");
+        let paths = WinPlatePaths::new(dir.path());
+        let protector = Arc::new(MockProtector::available());
+        let legacy_reader: LegacyEnvReader = Arc::new(|| Ok(BTreeMap::new()));
+        let manager = ServiceSettingsManager::with_dependencies(
+            paths,
+            protector.clone(),
+            HashMap::new(),
+            legacy_reader,
+            false,
+        );
+
+        let initial = complete_settings("initial");
+        write_service_settings_with(dir.path(), &initial, protector.as_ref()).unwrap();
+        manager.load_for_startup();
+
+        // Changing QWeather host without new secrets clears old QWeather secrets only.
+        let after_weather_clear = manager
+            .persist_patch_with_clear(
+                &ServiceSettingsPatch {
+                    qweather_api_host: Some("custom.qweather.example".to_string()),
+                    ..Default::default()
+                },
+                ServiceSettingsSecretClear::qweather_secrets(),
+            )
+            .unwrap();
+        assert!(!after_weather_clear.has_qweather_api_key);
+        assert!(!after_weather_clear.has_qweather_private_key);
+        assert_eq!(
+            after_weather_clear.qweather_api_host,
+            "custom.qweather.example"
+        );
+        assert!(after_weather_clear.has_deepseek_api_key);
+        assert!(after_weather_clear.has_github_token);
+        assert!(after_weather_clear.has_qq_mail_auth_code);
+
+        // Reloading from disk confirms ciphertexts were actually removed.
+        let reloaded = read_service_settings_with_report(dir.path(), protector.as_ref())
+            .unwrap()
+            .settings;
+        assert_eq!(reloaded.qweather_api_key, "");
+        assert_eq!(reloaded.qweather_private_key, "");
+        assert_eq!(reloaded.deepseek_api_key, initial.deepseek_api_key);
+        assert_eq!(reloaded.github_token, initial.github_token);
+        assert_eq!(reloaded.qq_mail_auth_code, initial.qq_mail_auth_code);
+
+        // Supplying one new secret alongside clear preserves the newly supplied secret while
+        // wiping the omitted one, and clear_deepseek_api_key wipes DeepSeek cleanly.
+        let replaced_one = manager
+            .persist_patch_with_clear(
+                &ServiceSettingsPatch {
+                    qweather_api_key: Some("brand-new-api-key".to_string()),
+                    ..Default::default()
+                },
+                ServiceSettingsSecretClear::qweather_secrets(),
+            )
+            .unwrap();
+        assert!(replaced_one.has_qweather_api_key);
+        assert!(!replaced_one.has_qweather_private_key);
+        assert_eq!(
+            manager.effective_settings().qweather_api_key,
+            "brand-new-api-key"
+        );
+
+        let cleared_deepseek = manager.clear_deepseek_api_key().unwrap();
+        assert!(!cleared_deepseek.has_deepseek_api_key);
+        assert_eq!(manager.effective_settings().deepseek_api_key, "");
+        assert!(manager.clear_qweather_secrets().unwrap().has_github_token);
+        assert_eq!(manager.effective_settings().qweather_api_key, "");
+    }
+
+    #[test]
+    fn explicit_clear_removes_legacy_fallback_and_undecryptable_entries() {
+        let dir = TestTempDir::new("service-settings-clear-legacy");
+        let paths = WinPlatePaths::new(dir.path());
+        let protector = Arc::new(MockProtector::available());
+        let initial = complete_settings("legacy");
+        write_service_settings_with(dir.path(), &initial, protector.as_ref()).unwrap();
+
+        let target = service_settings_path(dir.path());
+        let mut persisted: Value =
+            serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        persisted["encrypted"]["deepseekApiKey"] =
+            Value::String(BASE64_STANDARD.encode(b"v10\x01\x02\x03"));
+        fs::write(&target, serde_json::to_string_pretty(&persisted).unwrap()).unwrap();
+
+        let legacy_reader: LegacyEnvReader = Arc::new(|| {
+            Ok(BTreeMap::from([(
+                "DEEPSEEK_API_KEY".to_string(),
+                "stale-legacy-deepseek-key".to_string(),
+            )]))
+        });
+        let manager = ServiceSettingsManager::with_dependencies(
+            paths,
+            protector.clone(),
+            HashMap::new(),
+            legacy_reader,
+            true,
+        );
+
+        let startup = manager.load_for_startup();
+        assert_eq!(
+            startup.effective.deepseek_api_key,
+            "stale-legacy-deepseek-key"
+        );
+        assert_eq!(manager.undecryptable_secrets().len(), 1);
+
+        let cleared = manager
+            .persist_patch_with_clear(
+                &ServiceSettingsPatch {
+                    deepseek_base_url: Some("https://new.deepseek.example".to_string()),
+                    ..Default::default()
+                },
+                ServiceSettingsSecretClear::deepseek_api_key(),
+            )
+            .unwrap();
+        assert!(!cleared.has_deepseek_api_key);
+        assert_eq!(manager.effective_settings().deepseek_api_key, "");
+        assert!(manager.undecryptable_secrets().is_empty());
+
+        let persisted_after: Value =
+            serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert!(persisted_after["encrypted"].get("deepseekApiKey").is_none());
     }
 }

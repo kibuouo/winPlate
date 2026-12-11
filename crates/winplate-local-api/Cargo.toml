@@ -10,7 +10,7 @@ axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
 ed25519-dalek.workspace = true
-html-escape = "0.2"
+html-escape.workspace = true
 imap.workspace = true
 mail-parser = { workspace = true, features = ["full_encoding"] }
 pkcs8.workspace = true
@@ -31,7 +31,9 @@ url.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Com",
+    "Win32_System_Ole",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_UI_Accessibility",
     "Win32_UI_WindowsAndMessaging",
 ] }

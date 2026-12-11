@@ -375,13 +375,18 @@ pub fn compute_tooltip_placement(
 struct WindowManagerInner {
     quitting: bool,
     main_ready: bool,
+    main_generation: u64,
     main_loaded: bool,
+    main_js_ready: bool,
     main_show_when_ready: bool,
     main_pending_section: Option<Value>,
     main_pending_activation_section: Option<Value>,
     main_last_maximized: Option<bool>,
     floating_pinned: bool,
     floating_docked: bool,
+    floating_visible: bool,
+    floating_should_show: bool,
+    floating_js_ready: bool,
     floating_dock_control_interactive: bool,
     floating_pin_control_interactive: bool,
     floating_restore_bounds: Option<PixelRect>,
@@ -391,18 +396,58 @@ struct WindowManagerInner {
     floating_watchdogs_started: bool,
     tooltip_visible: bool,
     tooltip_loaded: bool,
+    tooltip_js_ready: bool,
     tooltip_pending_payload: Option<Value>,
+    tooltip_instance_generation: u64,
     tooltip_destroy_generation: u64,
 }
 
-#[derive(Default)]
 pub struct WindowManager {
     inner: Mutex<WindowManagerInner>,
+    tooltip_create_lock: Mutex<()>,
+    floating_poll_tx: tokio::sync::watch::Sender<(bool, bool)>,
+}
+
+impl Default for WindowManager {
+    fn default() -> Self {
+        let (floating_poll_tx, _) = tokio::sync::watch::channel((false, false));
+        Self {
+            inner: Mutex::new(WindowManagerInner::default()),
+            tooltip_create_lock: Mutex::new(()),
+            floating_poll_tx,
+        }
+    }
 }
 
 impl WindowManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn sync_floating_poll_state_locked(&self, guard: &WindowManagerInner) {
+        let active = !guard.quitting
+            && guard.floating_visible
+            && (guard.floating_docked || guard.floating_pinned);
+        let next = (active, guard.quitting);
+        let _ = self.floating_poll_tx.send_if_modified(|current| {
+            if *current != next {
+                *current = next;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn subscribe_floating_poll(&self) -> tokio::sync::watch::Receiver<(bool, bool)> {
+        self.floating_poll_tx.subscribe()
+    }
+
+    pub fn is_floating_visible(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .floating_visible
     }
 
     pub fn is_quitting(&self) -> bool {
@@ -413,10 +458,9 @@ impl WindowManager {
     }
 
     pub fn set_quitting(&self, quitting: bool) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .quitting = quitting;
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.quitting = quitting;
+        self.sync_floating_poll_state_locked(&guard);
     }
 
     pub fn mark_activation_ready(&self, app: &AppHandle) {
@@ -578,7 +622,7 @@ fn enforce_topmost_win32(window: &WebviewWindow, show_no_activate: bool) {
         if show_no_activate {
             flags |= SWP_SHOWWINDOW;
         }
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
     }
 }
 
@@ -596,7 +640,7 @@ pub fn detect_system_dark_mode() -> bool {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
             w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            0,
+            None,
             KEY_READ,
             &mut raw_key,
         )
@@ -665,11 +709,88 @@ fn theme_background_color(theme: &str) -> Color {
     }
 }
 
+fn read_app_theme(app: &AppHandle) -> String {
+    app.try_state::<AppState>()
+        .map(|state| {
+            state
+                .app_settings
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .appearance
+                .theme
+                .clone()
+        })
+        .unwrap_or_else(|| "dark".to_string())
+}
+
+fn flush_main_window_ready(app: &AppHandle, expected_gen: Option<u64>, fallback: bool) {
+    let wm = app.state::<WindowManager>();
+    let (should_show, pending_section) = {
+        let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(gen) = expected_gen {
+            if guard.main_generation != gen {
+                return;
+            }
+        }
+        if fallback && guard.main_js_ready {
+            return;
+        }
+        guard.main_loaded = true;
+        if !fallback {
+            guard.main_js_ready = true;
+        }
+        if guard.main_show_when_ready {
+            guard.main_show_when_ready = false;
+            (
+                true,
+                Some(
+                    guard
+                        .main_pending_section
+                        .take()
+                        .unwrap_or_else(|| Value::String("Dashboard".to_string())),
+                ),
+            )
+        } else {
+            (false, guard.main_pending_section.take())
+        }
+    };
+
+    if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        if should_show {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+        if let Some(section) = pending_section {
+            let _ = app.emit_to(MAIN_WINDOW_LABEL, "main:navigate", section);
+            let _ = app.emit_to(MAIN_WINDOW_LABEL, "status:refresh", Value::Null);
+        }
+        if !fallback {
+            if let Ok(maximized) = win.is_maximized() {
+                let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+                guard.main_last_maximized = Some(maximized);
+                drop(guard);
+                let _ = app.emit_to(MAIN_WINDOW_LABEL, "window:maximized", maximized);
+            }
+        }
+    }
+}
+
 pub fn create_main_window(app: &AppHandle, initial_theme: &str) -> Option<WebviewWindow> {
     if let Some(existing) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = existing.set_background_color(Some(theme_background_color(initial_theme)));
         return Some(existing);
     }
+
+    let instance_gen = {
+        let wm = app.state::<WindowManager>();
+        let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.main_generation += 1;
+        guard.main_loaded = false;
+        guard.main_js_ready = false;
+        guard.main_last_maximized = None;
+        guard.main_generation
+    };
 
     let bg = theme_background_color(initial_theme);
     let handle = app.clone();
@@ -692,31 +813,38 @@ pub fn create_main_window(app: &AppHandle, initial_theme: &str) -> Option<Webvie
         tauri::webview::PermissionKind::Geolocation => tauri::webview::PermissionResponse::Allow,
         _ => tauri::webview::PermissionResponse::Deny,
     })
-    .on_page_load(move |window, payload| {
+    .on_page_load(move |_window, payload| {
         if payload.event() != tauri::webview::PageLoadEvent::Finished {
             return;
         }
         let wm = handle_load.state::<WindowManager>();
-        let pending_section = {
+        let needs_fallback = {
             let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
-            guard.main_loaded = true;
-            if guard.main_show_when_ready {
-                guard.main_show_when_ready = false;
-                Some(
-                    guard
-                        .main_pending_section
-                        .take()
-                        .unwrap_or_else(|| Value::String("Dashboard".to_string())),
-                )
-            } else {
-                None
+            if guard.main_generation != instance_gen {
+                return;
             }
+            guard.main_loaded = true;
+            !guard.main_js_ready
         };
-        if let Some(section) = pending_section {
-            let _ = window.show();
-            let _ = window.set_focus();
-            let _ = handle_load.emit_to(MAIN_WINDOW_LABEL, "main:navigate", section);
-            let _ = handle_load.emit_to(MAIN_WINDOW_LABEL, "status:refresh", Value::Null);
+        if needs_fallback {
+            let app_fallback = handle_load.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let wm = app_fallback.state::<WindowManager>();
+                let should_flush = {
+                    let guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    !guard.quitting
+                        && guard.main_generation == instance_gen
+                        && !guard.main_js_ready
+                        && (guard.main_show_when_ready || guard.main_pending_section.is_some())
+                };
+                if should_flush {
+                    let app_main = app_fallback.clone();
+                    let _ = app_fallback.run_on_main_thread(move || {
+                        flush_main_window_ready(&app_main, Some(instance_gen), true);
+                    });
+                }
+            });
         }
     });
 
@@ -757,8 +885,13 @@ pub fn create_main_window(app: &AppHandle, initial_theme: &str) -> Option<Webvie
             }
             WindowEvent::Destroyed => {
                 let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
-                guard.main_loaded = false;
-                guard.main_last_maximized = None;
+                if guard.main_generation == instance_gen {
+                    guard.main_loaded = false;
+                    guard.main_js_ready = false;
+                    guard.main_show_when_ready = false;
+                    guard.main_pending_section = None;
+                    guard.main_last_maximized = None;
+                }
             }
             _ => {}
         }
@@ -771,16 +904,16 @@ pub fn show_main_window(app: &AppHandle, section: Option<Value>) {
     let target_nav = normalize_main_navigation(section);
     let win = match app.get_webview_window(MAIN_WINDOW_LABEL) {
         Some(w) => w,
-        None => match create_main_window(app, "dark") {
+        None => match create_main_window(app, &read_app_theme(app)) {
             Some(w) => w,
             None => return,
         },
     };
 
     let wm = app.state::<WindowManager>();
-    let loaded = {
+    let ready = {
         let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if !guard.main_loaded {
+        if !guard.main_js_ready {
             guard.main_show_when_ready = true;
             guard.main_pending_section = Some(target_nav);
             return;
@@ -788,7 +921,7 @@ pub fn show_main_window(app: &AppHandle, section: Option<Value>) {
         true
     };
 
-    if loaded {
+    if ready {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
@@ -894,6 +1027,7 @@ fn dock_floating_window(app: &AppHandle) -> bool {
         guard.floating_docked = true;
         guard.floating_dock_control_interactive = false;
         guard.floating_suppress_move_until = Some(Instant::now() + Duration::from_millis(250));
+        wm.sync_floating_poll_state_locked(&guard);
     }
 
     hide_tooltip_window(app);
@@ -962,6 +1096,7 @@ pub fn restore_floating_capsule(app: &AppHandle) -> bool {
         guard.floating_restore_bounds = Some(clamped);
         guard.floating_last_bounds = Some((clamped, target_monitor.scale_factor));
         guard.floating_suppress_move_until = Some(Instant::now() + Duration::from_millis(250));
+        wm.sync_floating_poll_state_locked(&guard);
         (clamped, target_monitor.scale_factor, guard.floating_pinned)
     };
 
@@ -979,6 +1114,7 @@ pub fn set_floating_pinned(app: &AppHandle, value: bool) -> bool {
         let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.floating_pinned = value;
         guard.floating_pin_control_interactive = false;
+        wm.sync_floating_poll_state_locked(&guard);
         guard.floating_docked
     };
     if let Some(win) = app.get_webview_window(FLOATING_WINDOW_LABEL) {
@@ -1088,6 +1224,9 @@ fn start_floating_watchdogs(app: &AppHandle) {
             if wm.is_quitting() {
                 break;
             }
+            if !wm.is_floating_visible() {
+                continue;
+            }
             let app_main = app_topmost.clone();
             let _ = app_topmost.run_on_main_thread(move || {
                 enforce_floating_always_on_top(&app_main, false);
@@ -1095,21 +1234,31 @@ fn start_floating_watchdogs(app: &AppHandle) {
         }
     });
 
-    // 60ms cursor hitbox polling for docked restore button & pinned pin-button
+    // 60ms cursor hitbox polling for docked restore button & pinned pin-button (paused when hidden or inactive)
     let app_poll = app.clone();
+    let mut poll_rx = wm.subscribe_floating_poll();
     tauri::async_runtime::spawn(async move {
-        let mut interval =
-            tokio::time::interval(Duration::from_millis(FLOATING_INTERACTION_POLL_MS));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
+            let (active, quitting) = *poll_rx.borrow_and_update();
             let wm = app_poll.state::<WindowManager>();
+            if quitting || wm.is_quitting() {
+                break;
+            }
+            if !active {
+                if poll_rx.changed().await.is_err() {
+                    break;
+                }
+                continue;
+            }
+
+            tokio::time::sleep(Duration::from_millis(FLOATING_INTERACTION_POLL_MS)).await;
+
             let snapshot = {
                 let guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
                 if guard.quitting {
                     break;
                 }
-                if !(guard.floating_docked || guard.floating_pinned) {
+                if !guard.floating_visible || !(guard.floating_docked || guard.floating_pinned) {
                     None
                 } else {
                     guard.floating_last_bounds.map(|(rect, scale)| {
@@ -1189,6 +1338,15 @@ pub fn create_floating_window(app: &AppHandle) -> Option<WebviewWindow> {
         return Some(existing);
     }
 
+    {
+        let wm = app.state::<WindowManager>();
+        let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.floating_visible = false;
+        guard.floating_should_show = true;
+        guard.floating_js_ready = false;
+        wm.sync_floating_poll_state_locked(&guard);
+    }
+
     let handle_load = app.clone();
     let builder = WebviewWindowBuilder::new(
         app,
@@ -1211,13 +1369,24 @@ pub fn create_floating_window(app: &AppHandle) -> Option<WebviewWindow> {
         if payload.event() != tauri::webview::PageLoadEvent::Finished {
             return;
         }
+        let should_show = {
+            let wm = handle_load.state::<WindowManager>();
+            let guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.floating_should_show && !guard.quitting
+        };
         apply_tool_window_styles(&window, false);
-        #[cfg(windows)]
-        enforce_topmost_win32(&window, true);
-        #[cfg(not(windows))]
-        let _ = window.show();
-        enforce_floating_always_on_top(&handle_load, true);
-        update_floating_cached_bounds(&handle_load, &window);
+        if should_show {
+            #[cfg(windows)]
+            enforce_topmost_win32(&window, true);
+            #[cfg(not(windows))]
+            let _ = window.show();
+            enforce_floating_always_on_top(&handle_load, true);
+            update_floating_cached_bounds(&handle_load, &window);
+            let wm = handle_load.state::<WindowManager>();
+            let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.floating_visible = true;
+            wm.sync_floating_poll_state_locked(&guard);
+        }
     });
 
     let win = match builder.build() {
@@ -1269,10 +1438,14 @@ pub fn create_floating_window(app: &AppHandle) -> Option<WebviewWindow> {
             WindowEvent::Destroyed => {
                 hide_tooltip_window(&app_clone);
                 let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+                guard.floating_visible = false;
+                guard.floating_should_show = false;
+                guard.floating_js_ready = false;
                 guard.floating_docked = false;
                 guard.floating_pinned = false;
                 guard.floating_restore_bounds = None;
                 guard.floating_last_bounds = None;
+                wm.sync_floating_poll_state_locked(&guard);
             }
             _ => {}
         }
@@ -1283,12 +1456,21 @@ pub fn create_floating_window(app: &AppHandle) -> Option<WebviewWindow> {
 }
 
 pub fn show_floating_window(app: &AppHandle) {
+    {
+        let wm = app.state::<WindowManager>();
+        let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.floating_should_show = true;
+    }
     if let Some(win) = app.get_webview_window(FLOATING_WINDOW_LABEL) {
         #[cfg(windows)]
         enforce_topmost_win32(&win, true);
         #[cfg(not(windows))]
         let _ = win.show();
         enforce_floating_always_on_top(app, true);
+        let wm = app.state::<WindowManager>();
+        let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.floating_visible = true;
+        wm.sync_floating_poll_state_locked(&guard);
     } else {
         let _ = create_floating_window(app);
     }
@@ -1296,15 +1478,95 @@ pub fn show_floating_window(app: &AppHandle) {
 
 pub fn hide_floating_window(app: &AppHandle) {
     hide_tooltip_window(app);
+    {
+        let wm = app.state::<WindowManager>();
+        let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.floating_should_show = false;
+        guard.floating_visible = false;
+        wm.sync_floating_poll_state_locked(&guard);
+    }
     if let Some(win) = app.get_webview_window(FLOATING_WINDOW_LABEL) {
         let _ = win.hide();
     }
 }
 
-fn create_tooltip_window(app: &AppHandle) -> Option<WebviewWindow> {
-    if let Some(existing) = app.get_webview_window(TOOLTIP_WINDOW_LABEL) {
-        return Some(existing);
+fn flush_tooltip_ready(app: &AppHandle, expected_gen: Option<u64>, fallback: bool) {
+    let wm = app.state::<WindowManager>();
+    let pending = {
+        let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(gen) = expected_gen {
+            if guard.tooltip_instance_generation != gen {
+                return;
+            }
+        }
+        if fallback && guard.tooltip_js_ready {
+            return;
+        }
+        guard.tooltip_loaded = true;
+        if !fallback {
+            guard.tooltip_js_ready = true;
+        }
+        if guard.tooltip_visible {
+            guard.tooltip_pending_payload.take()
+        } else {
+            None
+        }
+    };
+    if let Some(payload) = pending {
+        if let Some(win) = app.get_webview_window(TOOLTIP_WINDOW_LABEL) {
+            let _ = app.emit_to(TOOLTIP_WINDOW_LABEL, "tooltip:update", payload);
+            #[cfg(windows)]
+            enforce_topmost_win32(&win, true);
+            #[cfg(not(windows))]
+            let _ = win.show();
+        }
     }
+}
+
+pub fn handle_window_ready(app: &AppHandle, label: &str) {
+    match label {
+        MAIN_WINDOW_LABEL => flush_main_window_ready(app, None, false),
+        TOOLTIP_WINDOW_LABEL => flush_tooltip_ready(app, None, false),
+        FLOATING_WINDOW_LABEL => {
+            let wm = app.state::<WindowManager>();
+            let docked = {
+                let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+                guard.floating_js_ready = true;
+                guard.floating_docked
+            };
+            if docked {
+                notify_floating_dock_state(app, true);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn create_tooltip_window(app: &AppHandle) -> Option<(WebviewWindow, u64)> {
+    let wm = app.state::<WindowManager>();
+    let _create_guard = wm
+        .tooltip_create_lock
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    if let Some(existing) = app.get_webview_window(TOOLTIP_WINDOW_LABEL) {
+        let instance_gen = wm
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .tooltip_instance_generation;
+        return Some((existing, instance_gen));
+    }
+
+    let instance_gen = {
+        let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.tooltip_instance_generation += 1;
+        guard.tooltip_loaded = false;
+        guard.tooltip_js_ready = false;
+        guard.tooltip_visible = false;
+        guard.tooltip_pending_payload = None;
+        guard.tooltip_instance_generation
+    };
 
     let app_load = app.clone();
     let builder = WebviewWindowBuilder::new(
@@ -1329,33 +1591,36 @@ fn create_tooltip_window(app: &AppHandle) -> Option<WebviewWindow> {
             return;
         }
         apply_tool_window_styles(&window, true);
-        let app_delayed = app_load.clone();
-        tauri::async_runtime::spawn(async move {
-            // Allow `bootstrap.mjs` -> `await import("./app.js")` + `listen("tooltip:update")` to register.
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            let app_main = app_delayed.clone();
-            let _ = app_delayed.run_on_main_thread(move || {
-                let wm = app_main.state::<WindowManager>();
-                let pending = {
-                    let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
-                    guard.tooltip_loaded = true;
-                    if guard.tooltip_visible {
-                        guard.tooltip_pending_payload.take()
-                    } else {
-                        None
-                    }
+        let wm = app_load.state::<WindowManager>();
+        let needs_fallback = {
+            let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.tooltip_instance_generation != instance_gen {
+                return;
+            }
+            guard.tooltip_loaded = true;
+            !guard.tooltip_js_ready
+        };
+        if needs_fallback {
+            let app_fallback = app_load.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let wm = app_fallback.state::<WindowManager>();
+                let should_flush = {
+                    let guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    !guard.quitting
+                        && guard.tooltip_instance_generation == instance_gen
+                        && !guard.tooltip_js_ready
+                        && guard.tooltip_visible
+                        && guard.tooltip_pending_payload.is_some()
                 };
-                if let Some(payload) = pending {
-                    if let Some(win) = app_main.get_webview_window(TOOLTIP_WINDOW_LABEL) {
-                        let _ = app_main.emit_to(TOOLTIP_WINDOW_LABEL, "tooltip:update", payload);
-                        #[cfg(windows)]
-                        enforce_topmost_win32(&win, true);
-                        #[cfg(not(windows))]
-                        let _ = win.show();
-                    }
+                if should_flush {
+                    let app_main = app_fallback.clone();
+                    let _ = app_fallback.run_on_main_thread(move || {
+                        flush_tooltip_ready(&app_main, Some(instance_gen), true);
+                    });
                 }
             });
-        });
+        }
     });
 
     let win = match builder.build() {
@@ -1373,13 +1638,16 @@ fn create_tooltip_window(app: &AppHandle) -> Option<WebviewWindow> {
         if let WindowEvent::Destroyed = event {
             let wm = app_destroy.state::<WindowManager>();
             let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
-            guard.tooltip_loaded = false;
-            guard.tooltip_visible = false;
-            guard.tooltip_pending_payload = None;
+            if guard.tooltip_instance_generation == instance_gen {
+                guard.tooltip_loaded = false;
+                guard.tooltip_js_ready = false;
+                guard.tooltip_visible = false;
+                guard.tooltip_pending_payload = None;
+            }
         }
     });
 
-    Some(win)
+    Some((win, instance_gen))
 }
 
 fn parse_tooltip_anchor(raw: &Value) -> Option<TooltipAnchor> {
@@ -1420,14 +1688,7 @@ pub fn show_tooltip_window(app: &AppHandle, payload: Value) {
         return;
     };
 
-    let wm = app.state::<WindowManager>();
-    {
-        let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
-        guard.tooltip_visible = true;
-        guard.tooltip_destroy_generation += 1;
-    }
-
-    let Some(tip_win) = create_tooltip_window(app) else {
+    let Some((tip_win, instance_gen)) = create_tooltip_window(app) else {
         return;
     };
 
@@ -1438,8 +1699,16 @@ pub fn show_tooltip_window(app: &AppHandle, payload: Value) {
 
     let monitors = all_monitor_work_areas(&tip_win);
     let data_type = data_obj.get("type").and_then(Value::as_str).unwrap_or("");
+    let wm = app.state::<WindowManager>();
     let Some(placed) = compute_tooltip_placement(data_type, &anchor, floating_bounds, &monitors)
     else {
+        let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.tooltip_instance_generation == instance_gen {
+            guard.tooltip_visible = false;
+            guard.tooltip_pending_payload = None;
+        }
+        drop(guard);
+        let _ = tip_win.hide();
         return;
     };
 
@@ -1450,15 +1719,23 @@ pub fn show_tooltip_window(app: &AppHandle, payload: Value) {
     );
     let update_payload = Value::Object(data_obj);
 
-    let (is_loaded, still_visible) = {
+    let emit_immediately = {
         let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if !guard.tooltip_loaded {
-            guard.tooltip_pending_payload = Some(update_payload.clone());
+        if guard.tooltip_instance_generation != instance_gen {
+            return;
         }
-        (guard.tooltip_loaded, guard.tooltip_visible)
+        guard.tooltip_visible = true;
+        guard.tooltip_destroy_generation += 1;
+        if guard.tooltip_js_ready {
+            guard.tooltip_pending_payload = None;
+            true
+        } else {
+            guard.tooltip_pending_payload = Some(update_payload.clone());
+            false
+        }
     };
 
-    if is_loaded && still_visible {
+    if emit_immediately {
         let _ = app.emit_to(TOOLTIP_WINDOW_LABEL, "tooltip:update", update_payload);
         #[cfg(windows)]
         enforce_topmost_win32(&tip_win, true);
@@ -1469,12 +1746,15 @@ pub fn show_tooltip_window(app: &AppHandle, payload: Value) {
 
 pub fn hide_tooltip_window(app: &AppHandle) {
     let wm = app.state::<WindowManager>();
-    let generation = {
+    let (instance_gen, destroy_gen) = {
         let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.tooltip_visible = false;
         guard.tooltip_pending_payload = None;
         guard.tooltip_destroy_generation += 1;
-        guard.tooltip_destroy_generation
+        (
+            guard.tooltip_instance_generation,
+            guard.tooltip_destroy_generation,
+        )
     };
 
     if let Some(tip_win) = app.get_webview_window(TOOLTIP_WINDOW_LABEL) {
@@ -1491,7 +1771,8 @@ pub fn hide_tooltip_window(app: &AppHandle) {
             let guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
             !guard.quitting
                 && !guard.tooltip_visible
-                && guard.tooltip_destroy_generation == generation
+                && guard.tooltip_instance_generation == instance_gen
+                && guard.tooltip_destroy_generation == destroy_gen
         };
         if !should_destroy {
             return;
@@ -1501,7 +1782,9 @@ pub fn hide_tooltip_window(app: &AppHandle) {
             let wm = app_main.state::<WindowManager>();
             let still_idle = {
                 let guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
-                !guard.tooltip_visible && guard.tooltip_destroy_generation == generation
+                !guard.tooltip_visible
+                    && guard.tooltip_instance_generation == instance_gen
+                    && guard.tooltip_destroy_generation == destroy_gen
             };
             if still_idle {
                 if let Some(win) = app_main.get_webview_window(TOOLTIP_WINDOW_LABEL) {
@@ -1517,6 +1800,7 @@ pub fn quit_application(app: &AppHandle) {
     wm.set_quitting(true);
 
     if let Some(state) = app.try_state::<AppState>() {
+        state.trigger_local_api_shutdown();
         if let Some(server) = state
             .health_sync
             .lock()
@@ -1908,5 +2192,46 @@ mod tests {
         assert!(clamped.rect.x >= 1920);
         assert!(clamped.rect.x + clamped.rect.width <= 3840);
         assert_eq!(clamped.placement, "below");
+    }
+
+    #[test]
+    fn window_manager_pauses_floating_poll_when_hidden_and_isolates_generations() {
+        let wm = WindowManager::new();
+        let mut rx = wm.subscribe_floating_poll();
+        assert_eq!(*rx.borrow_and_update(), (false, false));
+
+        {
+            let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.floating_visible = true;
+            guard.floating_pinned = true;
+            wm.sync_floating_poll_state_locked(&guard);
+        }
+        assert_eq!(*rx.borrow_and_update(), (true, false));
+
+        {
+            let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.floating_visible = false;
+            wm.sync_floating_poll_state_locked(&guard);
+        }
+        assert_eq!(*rx.borrow_and_update(), (false, false));
+
+        wm.set_quitting(true);
+        assert_eq!(*rx.borrow_and_update(), (false, true));
+
+        // Verify stale tooltip generation does not clear newer instance state.
+        {
+            let mut guard = wm.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.tooltip_instance_generation = 2;
+            guard.tooltip_visible = true;
+            guard.tooltip_pending_payload = Some(json!({ "type": "github" }));
+
+            let stale_gen = 1;
+            if guard.tooltip_instance_generation == stale_gen {
+                guard.tooltip_visible = false;
+                guard.tooltip_pending_payload = None;
+            }
+            assert!(guard.tooltip_visible);
+            assert!(guard.tooltip_pending_payload.is_some());
+        }
     }
 }

@@ -25,6 +25,10 @@ pub const GITHUB_TIMEOUT_SECONDS: u64 = 4;
 static PUBLIC_CONTRIB_TIP_RE: OnceLock<Regex> = OnceLock::new();
 static PUBLIC_CONTRIB_COUNT_RE: OnceLock<Regex> = OnceLock::new();
 static WHITESPACE_RE: OnceLock<Regex> = OnceLock::new();
+static GITHUB_OWNER_RE: OnceLock<Regex> = OnceLock::new();
+static GITHUB_REPO_RE: OnceLock<Regex> = OnceLock::new();
+static CONTRIBUTION_DATE_RE: OnceLock<Regex> = OnceLock::new();
+static CONTRIBUTION_MONTH_RE: OnceLock<Regex> = OnceLock::new();
 
 fn public_contrib_tip_re() -> &'static Regex {
     PUBLIC_CONTRIB_TIP_RE.get_or_init(|| {
@@ -42,6 +46,42 @@ fn public_contrib_count_re() -> &'static Regex {
 
 fn whitespace_re() -> &'static Regex {
     WHITESPACE_RE.get_or_init(|| Regex::new(r"\s+").expect("whitespace regex"))
+}
+
+fn github_owner_re() -> &'static Regex {
+    GITHUB_OWNER_RE.get_or_init(|| {
+        Regex::new(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$").expect("github owner regex")
+    })
+}
+
+fn github_repo_re() -> &'static Regex {
+    GITHUB_REPO_RE
+        .get_or_init(|| Regex::new(r"^[A-Za-z0-9._-]{1,100}$").expect("github repo regex"))
+}
+
+fn contribution_date_re() -> &'static Regex {
+    CONTRIBUTION_DATE_RE
+        .get_or_init(|| Regex::new(r"^\d{4}-\d{2}-\d{2}$").expect("contribution date regex"))
+}
+
+fn contribution_month_re() -> &'static Regex {
+    CONTRIBUTION_MONTH_RE
+        .get_or_init(|| Regex::new(r"^\d{4}-\d{2}$").expect("contribution month regex"))
+}
+
+pub fn parse_github_repository(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim();
+    let (owner, repo) = trimmed.split_once('/')?;
+    if repo.contains('/') {
+        return None;
+    }
+    if owner == "." || owner == ".." || repo == "." || repo == ".." {
+        return None;
+    }
+    if !github_owner_re().is_match(owner) || !github_repo_re().is_match(repo) {
+        return None;
+    }
+    Some((owner, repo))
 }
 
 #[derive(Debug, Clone)]
@@ -848,20 +888,18 @@ impl GitHubService {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let parts: Vec<&str> = name_with_owner.split('/').collect();
-                if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+                let Some((owner, repo_name)) = parse_github_repository(&name_with_owner) else {
                     out_repo.insert("commits".to_string(), Value::Array(Vec::new()));
                     out_repo.insert("recordsAvailable".to_string(), Value::Bool(false));
                     return (idx, out_repo);
-                }
+                };
                 let count = out_repo
                     .get("count")
                     .and_then(Value::as_i64)
                     .unwrap_or(1)
                     .max(1)
                     .min(max_commits_per_repo);
-                let path =
-                    build_repo_commits_path(parts[0], parts[1], &uname, &since, &until, count);
+                let path = build_repo_commits_path(owner, repo_name, &uname, &since, &until, count);
                 match service.github_request(&path).await {
                     Ok(payload) => {
                         let mut commits: Vec<Value> = payload
@@ -904,17 +942,23 @@ impl GitHubService {
         results
     }
 
+    async fn resolve_username(&self, username: Option<&str>) -> Result<String, LocalApiError> {
+        if let Some(explicit) = username.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(explicit.to_string());
+        }
+        let config = Arc::clone(&self.config);
+        tokio::task::spawn_blocking(move || config.github_username())
+            .await
+            .map_err(|e| LocalApiError::Internal(format!("GitHub config task panicked: {e}")))
+    }
+
     pub async fn github_contribution_detail(
         &self,
         username: Option<&str>,
         date_text: Option<&str>,
         month_text: Option<&str>,
     ) -> Result<Value, LocalApiError> {
-        let resolved_username = username
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| self.config.github_username());
+        let resolved_username = self.resolve_username(username).await?;
 
         let ContributionRange {
             range_type,
@@ -924,8 +968,15 @@ impl GitHubService {
             end,
         } = parse_contribution_range(date_text, month_text)?;
 
-        let fallback_total =
-            self.github_cached_range_total(&resolved_username, &range_type, &range_key);
+        let this = self.clone();
+        let uname_fb = resolved_username.clone();
+        let rt_fb = range_type.clone();
+        let rk_fb = range_key.clone();
+        let fallback_total = tokio::task::spawn_blocking(move || {
+            this.github_cached_range_total(&uname_fb, &rt_fb, &rk_fb)
+        })
+        .await
+        .map_err(|e| LocalApiError::Internal(format!("GitHub cache task panicked: {e}")))?;
         let mut base = Map::new();
         base.insert("rangeType".to_string(), Value::String(range_type));
         base.insert("rangeKey".to_string(), Value::String(range_key));
@@ -1003,6 +1054,9 @@ impl GitHubService {
                 let Some(name) = repo.get("nameWithOwner").and_then(Value::as_str) else {
                     continue;
                 };
+                if parse_github_repository(name).is_none() {
+                    continue;
+                }
                 let Some(url) = repo.get("url").and_then(Value::as_str) else {
                     continue;
                 };
@@ -1087,11 +1141,7 @@ impl GitHubService {
         date_text: Option<&str>,
         month_text: Option<&str>,
     ) -> Result<Value, LocalApiError> {
-        let resolved_username = username
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| self.config.github_username());
+        let resolved_username = self.resolve_username(username).await?;
 
         let ContributionRange {
             range_type,
@@ -1102,12 +1152,8 @@ impl GitHubService {
         } = parse_contribution_range(date_text, month_text)?;
 
         let trimmed_repo = repository_name.trim();
-        let repo_parts: Vec<&str> = trimmed_repo.split('/').collect();
-        if repo_parts.len() != 2 || repo_parts[0].is_empty() || repo_parts[1].is_empty() {
-            return Err(LocalApiError::BadRequest(
-                "invalid repository name".to_string(),
-            ));
-        }
+        let (owner, repo) = parse_github_repository(trimmed_repo)
+            .ok_or_else(|| LocalApiError::BadRequest("invalid repository name".to_string()))?;
 
         let mut base = Map::new();
         base.insert("rangeType".to_string(), Value::String(range_type));
@@ -1131,14 +1177,7 @@ impl GitHubService {
 
         let since = start.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let until = end.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let path = build_repo_commits_path(
-            repo_parts[0],
-            repo_parts[1],
-            &resolved_username,
-            &since,
-            &until,
-            100,
-        );
+        let path = build_repo_commits_path(owner, repo, &resolved_username, &since, &until, 100);
 
         match self.github_request(&path).await {
             Ok(payload) => {
@@ -1250,7 +1289,15 @@ impl GitHubService {
             Err(err) => {
                 warn!(error = %err, "Failed to fetch GitHub contributions");
                 contribution_error = true;
-                if let Some(cached) = self.cached_github_contribution_summary(username) {
+                let this = self.clone();
+                let uname = username.to_string();
+                let cached_summary = tokio::task::spawn_blocking(move || {
+                    this.cached_github_contribution_summary(&uname)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(cached) = cached_summary {
                     used_cached_contributions = true;
                     cached
                 } else {
@@ -1373,7 +1420,7 @@ impl GitHubService {
 
     pub async fn github_status(&self, force: bool) -> Result<Value, LocalApiError> {
         let now_ms = self.clock.now_ms();
-        let username = self.config.github_username();
+        let username = self.resolve_username(None).await?;
         let expected_handle = format!("@{username}");
 
         {
@@ -1395,7 +1442,13 @@ impl GitHubService {
 
         match self.build_github_status(&username).await {
             Ok(data) => {
-                self.persist_github_status(&data)?;
+                let this = self.clone();
+                let data_db = data.clone();
+                tokio::task::spawn_blocking(move || this.persist_github_status(&data_db))
+                    .await
+                    .map_err(|e| {
+                        LocalApiError::Internal(format!("GitHub persist task panicked: {e}"))
+                    })??;
                 let mut guard = self.cache.lock().map_err(|_| {
                     LocalApiError::Internal("GitHub cache lock poisoned".to_string())
                 })?;
@@ -1404,7 +1457,13 @@ impl GitHubService {
             }
             Err(err) => {
                 let (reason, message) = github_failure_state(&err);
-                if let Some(mut cached) = self.cached_github_status() {
+                let this = self.clone();
+                let cached_opt = tokio::task::spawn_blocking(move || this.cached_github_status())
+                    .await
+                    .map_err(|e| {
+                        LocalApiError::Internal(format!("GitHub cache task panicked: {e}"))
+                    })?;
+                if let Some(mut cached) = cached_opt {
                     if cached.get("username").and_then(Value::as_str)
                         == Some(expected_handle.as_str())
                     {
@@ -1497,10 +1556,20 @@ fn parse_contribution_range(
     }
 
     if let Some(d_str) = date_opt {
+        if !contribution_date_re().is_match(d_str) {
+            return Err(LocalApiError::BadRequest(
+                "invalid contribution range".to_string(),
+            ));
+        }
         let parsed = NaiveDate::parse_from_str(d_str, "%Y-%m-%d")
             .map_err(|_| LocalApiError::BadRequest("invalid contribution range".to_string()))?;
-        let start = Utc.from_utc_datetime(&parsed.and_hms_opt(0, 0, 0).expect("midnight"));
-        let end = start + chrono::Duration::days(1);
+        let midnight = parsed
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| LocalApiError::BadRequest("invalid contribution range".to_string()))?;
+        let start = Utc.from_utc_datetime(&midnight);
+        let end = start
+            .checked_add_signed(chrono::Duration::days(1))
+            .ok_or_else(|| LocalApiError::BadRequest("invalid contribution range".to_string()))?;
         let label = parsed.format("%B %-d, %Y").to_string();
         return Ok(ContributionRange {
             range_type: "date".to_string(),
@@ -1512,18 +1581,33 @@ fn parse_contribution_range(
     }
 
     let m_str = month_opt.expect("month present when date absent");
+    if !contribution_month_re().is_match(m_str) {
+        return Err(LocalApiError::BadRequest(
+            "invalid contribution range".to_string(),
+        ));
+    }
     let first_day_str = format!("{m_str}-01");
     let parsed = NaiveDate::parse_from_str(&first_day_str, "%Y-%m-%d")
         .map_err(|_| LocalApiError::BadRequest("invalid contribution range".to_string()))?;
-    let start = Utc.from_utc_datetime(&parsed.and_hms_opt(0, 0, 0).expect("midnight"));
+    let start_naive = parsed
+        .and_hms_opt(0, 0, 0)
+        .ok_or_else(|| LocalApiError::BadRequest("invalid contribution range".to_string()))?;
+    let start = Utc.from_utc_datetime(&start_naive);
     let (next_year, next_month) = if parsed.month() == 12 {
-        (parsed.year() + 1, 1)
+        let y = parsed
+            .year()
+            .checked_add(1)
+            .ok_or_else(|| LocalApiError::BadRequest("invalid contribution range".to_string()))?;
+        (y, 1)
     } else {
         (parsed.year(), parsed.month() + 1)
     };
     let next_date = NaiveDate::from_ymd_opt(next_year, next_month, 1)
         .ok_or_else(|| LocalApiError::BadRequest("invalid contribution range".to_string()))?;
-    let end = Utc.from_utc_datetime(&next_date.and_hms_opt(0, 0, 0).expect("midnight"));
+    let end_naive = next_date
+        .and_hms_opt(0, 0, 0)
+        .ok_or_else(|| LocalApiError::BadRequest("invalid contribution range".to_string()))?;
+    let end = Utc.from_utc_datetime(&end_naive);
     let label = parsed.format("%B %Y").to_string();
     Ok(ContributionRange {
         range_type: "month".to_string(),
@@ -1881,5 +1965,120 @@ mod tests {
             commits["commits"][0]["message"],
             "feat: rust port\n\ndetails"
         );
+    }
+
+    #[tokio::test]
+    async fn github_rejects_path_traversal_and_extreme_dates_without_panic() {
+        let requested_urls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let urls_clone = Arc::clone(&requested_urls);
+        let transport = Arc::new(MockGitHubTransport::new(move |url, _headers, _body| {
+            urls_clone.lock().unwrap().push(url.to_string());
+            if url == "https://api.github.com/graphql" {
+                Ok(GitHubHttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&json!({
+                        "data": {
+                            "user": {
+                                "contributionsCollection": {
+                                    "totalCommitContributions": 1,
+                                    "commitContributionsByRepository": [
+                                        {
+                                            "repository": {
+                                                "nameWithOwner": "../..",
+                                                "url": "https://github.com/evil/evil"
+                                            },
+                                            "contributions": { "totalCount": 5 }
+                                        },
+                                        {
+                                            "repository": {
+                                                "nameWithOwner": "octocat/..",
+                                                "url": "https://github.com/octocat"
+                                            },
+                                            "contributions": { "totalCount": 3 }
+                                        },
+                                        {
+                                            "repository": {
+                                                "nameWithOwner": "kibuouo/winPlate",
+                                                "url": "https://github.com/kibuouo/winPlate"
+                                            },
+                                            "contributions": { "totalCount": 1 }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }))
+                    .unwrap(),
+                })
+            } else {
+                Ok(GitHubHttpResponse {
+                    status: 200,
+                    body: b"[]".to_vec(),
+                })
+            }
+        }));
+
+        let (_dir, service, _clock, _config) = setup_github(
+            transport,
+            ServiceSettings {
+                github_token: "ghp_secret".to_string(),
+                ..Default::default()
+            },
+        );
+
+        for bad_repo in [
+            "../..",
+            "../winPlate",
+            "kibuouo/..",
+            "./winPlate",
+            "kibuouo/.",
+            "-bad/winPlate",
+            "kibuouo/a/b",
+            "kibuouo/winPlate?x=1",
+        ] {
+            let err = service
+                .github_repository_commits(None, bad_repo, Some("2026-07-11"), None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, LocalApiError::BadRequest(_)),
+                "expected BadRequest for {bad_repo}"
+            );
+        }
+
+        // Extreme / non-4-digit dates must return BadRequest and never panic.
+        for bad_date in ["+262142-12-31", "262142-12-31", "2026-13-01", "2026-7-1"] {
+            let err = service
+                .github_contribution_detail(None, Some(bad_date), None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, LocalApiError::BadRequest(_)),
+                "expected BadRequest for date {bad_date}"
+            );
+        }
+        for bad_month in ["+262142-12", "2026-13", "2026-7"] {
+            let err = service
+                .github_contribution_detail(None, None, Some(bad_month))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, LocalApiError::BadRequest(_)),
+                "expected BadRequest for month {bad_month}"
+            );
+        }
+
+        // GraphQL `nameWithOwner` entries with `.` / `..` must be filtered out before REST calls.
+        let detail = service
+            .github_contribution_detail(None, Some("2026-07-11"), None)
+            .await
+            .unwrap();
+        assert_eq!(detail["repositoryCount"], 1);
+        assert_eq!(
+            detail["repositories"][0]["nameWithOwner"],
+            "kibuouo/winPlate"
+        );
+        let urls = requested_urls.lock().unwrap();
+        assert!(urls.iter().all(|u| !u.contains("..")));
     }
 }

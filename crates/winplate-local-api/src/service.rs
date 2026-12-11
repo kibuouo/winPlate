@@ -192,7 +192,10 @@ impl LocalApiService {
     }
 
     pub async fn status(&self, force: bool) -> Result<Value, LocalApiError> {
-        let mut result = self.db.status_modules()?;
+        let db = self.db.clone();
+        let mut result = tokio::task::spawn_blocking(move || db.status_modules())
+            .await
+            .map_err(|err| LocalApiError::Internal(format!("Status db task panicked: {err}")))??;
         let github = self.github.github_status(force).await?;
         result.insert("github".to_string(), github);
 
@@ -205,13 +208,25 @@ impl LocalApiService {
         let weather_val = if has_weather_key {
             match self.weather.current_weather_status(force).await {
                 Ok(data) => data,
-                Err(err) => self
-                    .weather
-                    .unavailable_weather_status(err.message(), "unavailable")?,
+                Err(err) => {
+                    let weather = Arc::clone(&self.weather);
+                    let msg = err.message().to_string();
+                    tokio::task::spawn_blocking(move || {
+                        weather.unavailable_weather_status(&msg, "unavailable")
+                    })
+                    .await
+                    .map_err(|e| {
+                        LocalApiError::Internal(format!("Weather db task panicked: {e}"))
+                    })??
+                }
             }
         } else {
-            self.weather
-                .unavailable_weather_status("天气实况未配置 API Key", "unconfigured")?
+            let weather = Arc::clone(&self.weather);
+            tokio::task::spawn_blocking(move || {
+                weather.unavailable_weather_status("天气实况未配置 API Key", "unconfigured")
+            })
+            .await
+            .map_err(|e| LocalApiError::Internal(format!("Weather db task panicked: {e}")))??
         };
         result.insert("weather".to_string(), weather_val);
 
@@ -283,6 +298,13 @@ impl LocalApiService {
         self.weather.qweather_usage()
     }
 
+    pub async fn get_weather_usage_async(&self) -> Result<Value, LocalApiError> {
+        let weather = Arc::clone(&self.weather);
+        tokio::task::spawn_blocking(move || weather.qweather_usage())
+            .await
+            .map_err(|err| LocalApiError::Internal(format!("Weather usage task panicked: {err}")))?
+    }
+
     pub async fn refresh_weather_official_usage(&self) -> Result<Value, LocalApiError> {
         self.weather.qweather_official_stats().await
     }
@@ -346,13 +368,13 @@ impl LocalApiService {
     ) -> Result<NotificationApiSummary, LocalApiError> {
         let notifications = self.notifications.clone();
         let config = self.config.clone();
-        tokio::task::spawn_blocking(move || {
+        let summary = tokio::task::spawn_blocking(move || {
             notifications.sync_desktop_importers(config.as_ref());
+            notifications.summary(limit)
         })
         .await
-        .map_err(|err| LocalApiError::Internal(format!("Importer task panicked: {err}")))?;
+        .map_err(|err| LocalApiError::Internal(format!("Importer task panicked: {err}")))??;
 
-        let summary = self.notifications.summary(limit)?;
         if Handle::try_current().is_ok() {
             debug!("Scheduling debounced digest refresh after notification summary query");
             std::mem::drop(self.summary_service.schedule_refresh());
@@ -371,15 +393,36 @@ impl LocalApiService {
         Ok(record)
     }
 
+    pub async fn push_notification_async(
+        &self,
+        payload: NotificationPayload,
+    ) -> Result<NotificationRecord, LocalApiError> {
+        let notifications = self.notifications.clone();
+        let record = tokio::task::spawn_blocking(move || notifications.push_notification(&payload))
+            .await
+            .map_err(|err| {
+                LocalApiError::Internal(format!("Notification task panicked: {err}"))
+            })??;
+        if Handle::try_current().is_ok() {
+            std::mem::drop(self.summary_service.schedule_refresh());
+        }
+        Ok(record)
+    }
+
     pub async fn mark_notification_read(
         &self,
         notification_id: &str,
     ) -> Result<NotificationApiSummary, LocalApiError> {
-        let safe_id = notification_id.trim();
+        let safe_id = notification_id.trim().to_string();
         if let Some(uid) = safe_id.strip_prefix("mail:") {
             self.mail.mark_mail_notification_read(uid).await?;
         } else {
-            self.notifications.mark_read(safe_id)?;
+            let notifications = self.notifications.clone();
+            tokio::task::spawn_blocking(move || notifications.mark_read(&safe_id))
+                .await
+                .map_err(|err| {
+                    LocalApiError::Internal(format!("Notification task panicked: {err}"))
+                })??;
         }
         self.notification_summary(50).await
     }
@@ -388,31 +431,58 @@ impl LocalApiService {
         &self,
         ids: &[String],
     ) -> Result<NotificationApiSummary, LocalApiError> {
-        self.notifications
-            .mark_development_notifications_read(ids)?;
+        let notifications = self.notifications.clone();
+        let owned_ids = ids.to_vec();
+        tokio::task::spawn_blocking(move || {
+            notifications.mark_development_notifications_read(&owned_ids)
+        })
+        .await
+        .map_err(|err| LocalApiError::Internal(format!("Notification task panicked: {err}")))??;
         self.notification_summary(50).await
     }
 
     pub async fn mark_all_notifications_read(
         &self,
     ) -> Result<NotificationApiSummary, LocalApiError> {
-        let mail_ids = self.notifications.unread_ids(Some("mail"))?;
-        for notification_id in mail_ids {
-            if let Some(uid) = notification_id.strip_prefix("mail:") {
-                self.mail.mark_mail_notification_read(uid).await?;
-            }
+        let notifications = self.notifications.clone();
+        let mail_ids = tokio::task::spawn_blocking(move || notifications.unread_ids(Some("mail")))
+            .await
+            .map_err(|err| {
+                LocalApiError::Internal(format!("Notification task panicked: {err}"))
+            })??;
+        let mail_uids: Vec<String> = mail_ids
+            .into_iter()
+            .filter_map(|id| id.strip_prefix("mail:").map(ToOwned::to_owned))
+            .collect();
+        if !mail_uids.is_empty() {
+            self.mail.mark_mail_notifications_read(&mail_uids).await?;
         }
-        self.notifications.mark_all_read()?;
+        let notifications = self.notifications.clone();
+        tokio::task::spawn_blocking(move || notifications.mark_all_read())
+            .await
+            .map_err(|err| {
+                LocalApiError::Internal(format!("Notification task panicked: {err}"))
+            })??;
         self.notification_summary(50).await
     }
 
     pub async fn clear_read_notifications(&self) -> Result<NotificationApiSummary, LocalApiError> {
-        self.notifications.clear_read()?;
+        let notifications = self.notifications.clone();
+        tokio::task::spawn_blocking(move || notifications.clear_read())
+            .await
+            .map_err(|err| {
+                LocalApiError::Internal(format!("Notification task panicked: {err}"))
+            })??;
         self.notification_summary(50).await
     }
 
     pub async fn clear_notifications(&self) -> Result<NotificationApiSummary, LocalApiError> {
-        self.notifications.clear()?;
+        let notifications = self.notifications.clone();
+        tokio::task::spawn_blocking(move || notifications.clear())
+            .await
+            .map_err(|err| {
+                LocalApiError::Internal(format!("Notification task panicked: {err}"))
+            })??;
         self.notification_summary(50).await
     }
 
@@ -540,6 +610,7 @@ mod tests {
 
     struct StubMailTransport {
         seen_calls: std::sync::Mutex<Vec<(String, bool)>>,
+        seen_batches: std::sync::Mutex<Vec<(Vec<String>, bool)>>,
     }
     impl MailTransport for StubMailTransport {
         fn probe_inbox(&self, _config: &MailConfig) -> Result<(), LocalApiError> {
@@ -573,6 +644,22 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((uid.to_string(), seen));
+            Ok(())
+        }
+        fn mark_uids_seen(
+            &self,
+            _config: &MailConfig,
+            uids: &[String],
+            seen: bool,
+        ) -> Result<(), LocalApiError> {
+            self.seen_batches
+                .lock()
+                .unwrap()
+                .push((uids.to_vec(), seen));
+            let mut calls = self.seen_calls.lock().unwrap();
+            for uid in uids {
+                calls.push((uid.clone(), seen));
+            }
             Ok(())
         }
         fn mark_all_seen(&self, _config: &MailConfig) -> Result<usize, LocalApiError> {
@@ -623,6 +710,7 @@ mod tests {
         let config = Arc::new(MemoryConfigProvider::new(settings));
         let mail_transport = Arc::new(StubMailTransport {
             seen_calls: std::sync::Mutex::new(Vec::new()),
+            seen_batches: std::sync::Mutex::new(Vec::new()),
         });
         let service = LocalApiService::with_dependencies(
             db,
@@ -715,5 +803,45 @@ mod tests {
             *mail_transport.seen_calls.lock().unwrap(),
             vec![("100".to_string(), true)]
         );
+    }
+
+    #[tokio::test]
+    async fn mark_all_notifications_read_batches_mail_uids_into_single_imap_session() {
+        let (_dir, service, mail_transport) = setup_service(ServiceSettings {
+            qq_mail_address: "user@qq.com".to_string(),
+            qq_mail_auth_code: "auth-code".to_string(),
+            ..Default::default()
+        });
+        for uid in ["101", "102", "103"] {
+            service
+                .push_notification(&NotificationPayload {
+                    source: "mail".to_string(),
+                    title: format!("Mail {uid}"),
+                    message: Some("Body".to_string()),
+                    level: "info".to_string(),
+                    external_url: Some("https://mail.qq.com/".to_string()),
+                    created_at: None,
+                    id: Some(format!("mail:{uid}")),
+                })
+                .unwrap();
+        }
+        service
+            .push_notification(&NotificationPayload {
+                source: "system".to_string(),
+                title: "Sys".to_string(),
+                message: None,
+                level: "info".to_string(),
+                external_url: None,
+                created_at: None,
+                id: Some("sys:1".to_string()),
+            })
+            .unwrap();
+
+        let after = service.mark_all_notifications_read().await.unwrap();
+        assert_eq!(after.unread_count, 0);
+        let batches = mail_transport.seen_batches.lock().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].0.len(), 3);
+        assert!(batches[0].1);
     }
 }

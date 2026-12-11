@@ -2,12 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use chrono::DateTime;
 use regex::Regex;
-use rusqlite::{params, Connection, OpenFlags, Row};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension as _, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -673,7 +674,7 @@ impl NotificationManager {
                 params![import_id],
                 |row| row.get(0),
             )
-            .ok();
+            .optional()?;
         Ok(exists.is_some())
     }
 
@@ -731,7 +732,12 @@ impl NotificationManager {
             return Err(LocalApiError::BadRequest("开发通知标识无效".to_string()));
         }
         self.mark_many_read(&cleaned, Some(&["codex", "chatgpt"]))
-            .map_err(|_| LocalApiError::BadRequest("只能批量标记开发通知".to_string()))?;
+            .map_err(|err| match err {
+                LocalApiError::BadRequest(_) | LocalApiError::Validation(_) => {
+                    LocalApiError::BadRequest("只能批量标记开发通知".to_string())
+                }
+                other => other,
+            })?;
         self.summary(50)
     }
 
@@ -885,7 +891,7 @@ impl NotificationManager {
                     params![candidate.title, imported_at],
                     |r| r.get(0),
                 )
-                .ok();
+                .optional()?;
             let failed = is_chatgpt_failure_status(&candidate.status);
             let level = if failed { "warning" } else { "success" };
             let message = chatgpt_task_message(&candidate.status, &candidate.summary, failed);
@@ -1247,13 +1253,53 @@ pub fn collect_chatgpt_log_candidates(
 }
 
 #[cfg(windows)]
-fn collect_chatgpt_uia_candidates_with_timeout(timeout: Duration) -> Vec<ChatGptUiCandidate> {
+static CHATGPT_UIA_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct InFlightResetGuard(&'static AtomicBool);
+
+impl Drop for InFlightResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn collect_names_with_in_flight_guard<F>(
+    in_flight: &'static AtomicBool,
+    timeout: Duration,
+    collect: F,
+) -> Vec<String>
+where
+    F: FnOnce() -> Vec<String> + Send + 'static,
+{
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let guard = InFlightResetGuard(in_flight);
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let names = collect_chatgpt_uia_button_names();
-        let _ = tx.send(names);
-    });
-    let names = rx.recv_timeout(timeout).unwrap_or_default();
+    let spawn_res = std::thread::Builder::new()
+        .name("winplate-chatgpt-uia".to_string())
+        .spawn(move || {
+            let _guard = guard;
+            let names = collect();
+            let _ = tx.send(names);
+        });
+    if spawn_res.is_err() {
+        return Vec::new();
+    }
+    rx.recv_timeout(timeout).unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn collect_chatgpt_uia_candidates_with_timeout(timeout: Duration) -> Vec<ChatGptUiCandidate> {
+    let names = collect_names_with_in_flight_guard(
+        &CHATGPT_UIA_IN_FLIGHT,
+        timeout,
+        collect_chatgpt_uia_button_names,
+    );
     parse_chatgpt_ui_candidates(names.into_iter().map(|name| (name, None)))
 }
 
@@ -1264,9 +1310,9 @@ fn collect_chatgpt_uia_candidates_with_timeout(_timeout: Duration) -> Vec<ChatGp
 
 #[cfg(windows)]
 fn collect_chatgpt_uia_button_names() -> Vec<String> {
-    use windows::core::VARIANT;
+    use windows::core::BOOL;
     use windows::Win32::Foundation::{
-        CloseHandle, BOOL, HANDLE, HWND, LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+        CloseHandle, HANDLE, HWND, LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -1276,6 +1322,7 @@ fn collect_chatgpt_uia_button_names() -> Vec<String> {
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ButtonControlTypeId,
         UIA_ControlTypePropertyId,
@@ -1870,7 +1917,10 @@ impl NotificationSummaryService {
 
     pub async fn refresh_now(&self, force: bool) -> Result<DigestSnapshot, LocalApiError> {
         let mut guard = self.state.lock().await;
-        let summary = self.manager.summary(50)?;
+        let manager = self.manager.clone();
+        let summary = tokio::task::spawn_blocking(move || manager.summary(50))
+            .await
+            .map_err(|err| LocalApiError::Internal(format!("Summary db task panicked: {err}")))??;
         let now_ms = self.clock.now_ms();
         let core_items: Vec<Notification> = summary
             .items
@@ -2431,5 +2481,58 @@ mod tests {
         assert_eq!(digest.digest.headline, "暂无新通知");
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn uia_in_flight_guard_skips_overlapping_polls_and_resets_after_completion() {
+        static TEST_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+
+        // Run first poll in a helper thread that hangs until `release_tx` fires.
+        let handle = std::thread::spawn(move || {
+            collect_names_with_in_flight_guard(
+                &TEST_IN_FLIGHT,
+                Duration::from_millis(20),
+                move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                    vec!["First. 已完成. ok".to_string()]
+                },
+            )
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        // While first poll is hung, overlapping poll must skip immediately without spawning.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let skipped = collect_names_with_in_flight_guard(
+            &TEST_IN_FLIGHT,
+            Duration::from_millis(50),
+            move || {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                vec!["Should not run".to_string()]
+            },
+        );
+        assert!(skipped.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let _ = release_tx.send(());
+        let _ = handle.join();
+
+        // Wait briefly for worker thread to drop `InFlightResetGuard`.
+        for _ in 0..40 {
+            if !TEST_IN_FLIGHT.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!TEST_IN_FLIGHT.load(Ordering::Acquire));
+
+        let next =
+            collect_names_with_in_flight_guard(&TEST_IN_FLIGHT, Duration::from_millis(200), || {
+                vec!["Recovered. 已完成. ok".to_string()]
+            });
+        assert_eq!(next, vec!["Recovered. 已完成. ok".to_string()]);
     }
 }

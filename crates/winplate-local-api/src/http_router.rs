@@ -1,17 +1,23 @@
 use std::collections::HashMap;
 use std::env;
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{FromRequest, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::net::TcpListener;
+use url::Url;
 
-use crate::error::LocalApiError;
+use crate::error::{json_error_response, LocalApiError};
 use crate::notifications::{NotificationPayload, NotificationReadManyPayload};
 use crate::service::LocalApiService;
 use crate::weather::{ManualWeatherLocationInput, WeatherLocationInput};
@@ -44,14 +50,40 @@ pub async fn serve_router(
     listener: TcpListener,
     service: Arc<LocalApiService>,
 ) -> Result<(), LocalApiError> {
-    let app = build_router(service);
+    serve_router_with_shutdown(listener, service, std::future::pending()).await
+}
+
+/// Serve the Axum router on a pre-bound loopback TCP listener with graceful shutdown.
+pub async fn serve_router_with_shutdown<F>(
+    listener: TcpListener,
+    service: Arc<LocalApiService>,
+    shutdown: F,
+) -> Result<(), LocalApiError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let expected_port = listener.local_addr().ok().map(|addr| addr.port());
+    let app = build_router_for_port(service, expected_port);
     axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
         .await
         .map_err(|err| LocalApiError::Internal(format!("HTTP server error: {err}")))
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SecurityConfig {
+    expected_port: Option<u16>,
+}
+
 /// Build the Axum router implementing all 28 WinPlate local-API endpoints (without browser CORS).
 pub fn build_router(service: Arc<LocalApiService>) -> Router {
+    build_router_for_port(service, None)
+}
+
+/// Build the Axum router enforcing loopback `Host` (matching `expected_port` when provided),
+/// `Origin`, and `Sec-Fetch-Site` protections against DNS-rebinding and webpage CSRF.
+pub fn build_router_for_port(service: Arc<LocalApiService>, expected_port: Option<u16>) -> Router {
+    let security = SecurityConfig { expected_port };
     Router::new()
         .route("/api/health", get(health))
         .route("/api/modules", get(modules))
@@ -108,17 +140,221 @@ pub fn build_router(service: Arc<LocalApiService>) -> Router {
         )
         .route("/api/notifications/read", delete(delete_read_notifications))
         .route("/api/notifications", delete(delete_notifications))
+        .layer(middleware::from_fn_with_state(
+            security,
+            enforce_loopback_origin_middleware,
+        ))
         .with_state(service)
 }
 
-fn decode_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, LocalApiError> {
-    if body.trim_ascii().is_empty() {
-        return Err(LocalApiError::Validation(
-            "Request body is required".to_string(),
-        ));
+fn is_allowed_host(raw: &str, expected_port: Option<u16>) -> bool {
+    if raw.is_empty()
+        || raw.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#')
+        })
+    {
+        return false;
     }
-    serde_json::from_slice::<T>(body)
-        .map_err(|err| LocalApiError::Validation(format!("Invalid request payload: {err}")))
+
+    let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr != "::1" {
+            return false;
+        }
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p_str) = after.strip_prefix(':') {
+            if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            let Ok(parsed) = p_str.parse::<u16>() else {
+                return false;
+            };
+            if parsed == 0 {
+                return false;
+            }
+            Some(parsed)
+        } else {
+            return false;
+        };
+        ("::1", port)
+    } else if let Some((h, p_str)) = raw.split_once(':') {
+        if p_str.contains(':') || p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(parsed) = p_str.parse::<u16>() else {
+            return false;
+        };
+        if parsed == 0 {
+            return false;
+        }
+        (h, Some(parsed))
+    } else {
+        (raw, None)
+    };
+
+    if !(host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")) && host != "::1" {
+        return false;
+    }
+
+    match expected_port {
+        Some(expected) => port == Some(expected),
+        None => true,
+    }
+}
+
+fn is_allowed_origin(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("null") {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !(parsed.path().is_empty() || parsed.path() == "/")
+    {
+        return false;
+    }
+    match parsed.scheme() {
+        "tauri" => parsed.port().is_none() && matches!(parsed.host_str(), Some("localhost") | None),
+        "http" | "https" => match parsed.host_str() {
+            Some("tauri.localhost") | Some("ipc.localhost") => parsed.port().is_none(),
+            Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1") => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn validate_request_headers(
+    headers: &HeaderMap,
+    security: SecurityConfig,
+) -> Result<(), &'static str> {
+    let mut host_iter = headers.get_all(header::HOST).iter();
+    let Some(host_val) = host_iter.next() else {
+        return Err("Forbidden: missing Host header");
+    };
+    if host_iter.next().is_some() {
+        return Err("Forbidden: duplicate Host header");
+    }
+    let Ok(host_str) = host_val.to_str() else {
+        return Err("Forbidden: invalid Host header");
+    };
+    if !is_allowed_host(host_str, security.expected_port) {
+        return Err("Forbidden: untrusted Host header");
+    }
+
+    for sec_fetch_site in headers.get_all("sec-fetch-site") {
+        let Ok(val) = sec_fetch_site.to_str() else {
+            return Err("Forbidden: invalid Sec-Fetch-Site header");
+        };
+        let normalized = val.trim().to_ascii_lowercase();
+        if normalized == "cross-site"
+            || !matches!(normalized.as_str(), "same-origin" | "same-site" | "none")
+        {
+            return Err("Forbidden: cross-site request blocked");
+        }
+    }
+
+    let mut origin_iter = headers.get_all(header::ORIGIN).iter();
+    if let Some(origin_val) = origin_iter.next() {
+        if origin_iter.next().is_some() {
+            return Err("Forbidden: duplicate Origin header");
+        }
+        let Ok(origin_str) = origin_val.to_str() else {
+            return Err("Forbidden: invalid Origin header");
+        };
+        if !is_allowed_origin(origin_str) {
+            return Err("Forbidden: cross-origin request blocked");
+        }
+    }
+
+    Ok(())
+}
+
+async fn enforce_loopback_origin_middleware(
+    State(security): State<SecurityConfig>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Err(reason) = validate_request_headers(req.headers(), security) {
+        return json_error_response(StatusCode::FORBIDDEN, reason);
+    }
+    next.run(req).await
+}
+
+struct AppJson<T>(T);
+
+fn map_json_rejection(rejection: JsonRejection) -> Response {
+    let status = rejection.status();
+    let detail = match &rejection {
+        JsonRejection::MissingJsonContentType(_) => {
+            "Expected request with `Content-Type: application/json`".to_string()
+        }
+        JsonRejection::JsonSyntaxError(err) => {
+            format!("Invalid request payload: {}", err.body_text())
+        }
+        JsonRejection::JsonDataError(err) => {
+            format!("Invalid request payload: {}", err.body_text())
+        }
+        JsonRejection::BytesRejection(err) => err.body_text(),
+        _ => rejection.body_text(),
+    };
+    json_error_response(status, &detail)
+}
+
+impl<T, S> FromRequest<S> for AppJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(val)) => Ok(Self(val)),
+            Err(rejection) => Err(map_json_rejection(rejection)),
+        }
+    }
+}
+
+struct OptionalAppJson<T>(Option<T>);
+
+impl<T, S> FromRequest<S> for OptionalAppJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        if req.headers().contains_key(header::CONTENT_TYPE) {
+            match Json::<Option<T>>::from_request(req, state).await {
+                Ok(Json(val)) => Ok(Self(val)),
+                Err(rejection) => Err(map_json_rejection(rejection)),
+            }
+        } else {
+            let bytes = Bytes::from_request(req, state)
+                .await
+                .map_err(|err| json_error_response(err.status(), &err.body_text()))?;
+            if bytes.trim_ascii().is_empty() {
+                Ok(Self(None))
+            } else {
+                Err(json_error_response(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "Expected request with `Content-Type: application/json`",
+                ))
+            }
+        }
+    }
 }
 
 fn parse_query_bool(raw: Option<&str>, default: bool) -> Result<bool, LocalApiError> {
@@ -193,14 +429,8 @@ async fn github_commits(
 
 async fn refresh_weather(
     State(service): State<Arc<LocalApiService>>,
-    body: Bytes,
+    OptionalAppJson(location): OptionalAppJson<WeatherLocationInput>,
 ) -> Result<Json<Value>, LocalApiError> {
-    let trimmed = body.trim_ascii();
-    let location = if trimmed.is_empty() || trimmed == b"null" {
-        None
-    } else {
-        Some(decode_json::<WeatherLocationInput>(trimmed)?)
-    };
     Ok(Json(service.refresh_weather(location).await?))
 }
 
@@ -214,16 +444,15 @@ async fn search_weather_locations(
 
 async fn set_manual_weather_location(
     State(service): State<Arc<LocalApiService>>,
-    body: Bytes,
+    AppJson(location): AppJson<ManualWeatherLocationInput>,
 ) -> Result<Json<Value>, LocalApiError> {
-    let location = decode_json::<ManualWeatherLocationInput>(&body)?;
     Ok(Json(service.set_manual_weather_location(location).await?))
 }
 
 async fn get_weather_usage(
     State(service): State<Arc<LocalApiService>>,
 ) -> Result<Json<Value>, LocalApiError> {
-    Ok(Json(service.get_weather_usage()?))
+    Ok(Json(service.get_weather_usage_async().await?))
 }
 
 async fn refresh_weather_official_usage(
@@ -306,10 +535,9 @@ async fn get_notifications(
 
 async fn create_notification(
     State(service): State<Arc<LocalApiService>>,
-    body: Bytes,
+    AppJson(payload): AppJson<NotificationPayload>,
 ) -> Result<impl axum::response::IntoResponse, LocalApiError> {
-    let payload = decode_json::<NotificationPayload>(&body)?;
-    Ok(Json(service.push_notification(&payload)?))
+    Ok(Json(service.push_notification_async(payload).await?))
 }
 
 async fn mark_notification_as_read(
@@ -323,9 +551,8 @@ async fn mark_notification_as_read(
 
 async fn mark_development_notifications_as_read(
     State(service): State<Arc<LocalApiService>>,
-    body: Bytes,
+    AppJson(payload): AppJson<NotificationReadManyPayload>,
 ) -> Result<impl axum::response::IntoResponse, LocalApiError> {
-    let payload = decode_json::<NotificationReadManyPayload>(&body)?;
     Ok(Json(
         service
             .mark_development_notifications_read(&payload.ids)
@@ -589,12 +816,14 @@ mod tests {
             Some(raw) => Request::builder()
                 .method(method)
                 .uri(uri)
+                .header("host", "127.0.0.1:8765")
                 .header("content-type", "application/json")
                 .body(Body::from(raw.to_string()))
                 .unwrap(),
             None => Request::builder()
                 .method(method)
                 .uri(uri)
+                .header("host", "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
         };
@@ -837,5 +1066,247 @@ mod tests {
         let listener = bind_local_listener(0).await.unwrap();
         let addr = listener.local_addr().unwrap();
         assert_eq!(addr.ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+
+    #[tokio::test]
+    async fn router_blocks_dns_rebinding_host_and_cross_site_origins() {
+        let (_dir, _router, svc) = setup_router();
+        let router = build_router_for_port(svc, Some(8765));
+
+        // Missing Host -> 403
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/health")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Untrusted Host / mismatched port -> 403
+        for bad_host in [
+            "attacker.example:8765",
+            "127.0.0.1.evil.com:8765",
+            "127.0.0.1:9999",
+            "127.0.0.1",
+            "192.168.1.2:8765",
+            "localhost:8765@evil.com",
+        ] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/health")
+                .header("host", bad_host)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                router.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for host {bad_host}"
+            );
+        }
+
+        // Allowed loopback Hosts -> 200
+        for ok_host in [
+            "127.0.0.1:8765",
+            "localhost:8765",
+            "LOCALHOST:8765",
+            "[::1]:8765",
+        ] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/health")
+                .header("host", ok_host)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                router.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::OK,
+                "expected 200 for host {ok_host}"
+            );
+        }
+
+        // Cross-site Origin -> 403
+        for bad_origin in [
+            "https://evil.example",
+            "http://evil.example:8765",
+            "http://192.168.1.5:8765",
+            "file://",
+            "http://tauri.localhost:8765",
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/mail/read-all")
+                .header("host", "127.0.0.1:8765")
+                .header("origin", bad_origin)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                router.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for origin {bad_origin}"
+            );
+        }
+
+        // Sec-Fetch-Site: cross-site (even with Origin: null) -> 403
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/mail/read-all")
+            .header("host", "127.0.0.1:8765")
+            .header("origin", "null")
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Allowed Tauri & loopback origins -> allowed
+        for ok_origin in [
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "http://ipc.localhost",
+            "tauri://localhost",
+            "http://127.0.0.1:8765",
+            "http://localhost:5173",
+            "null",
+        ] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/health")
+                .header("host", "127.0.0.1:8765")
+                .header("origin", ok_origin)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                router.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::OK,
+                "expected 200 for origin {ok_origin}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn router_enforces_json_content_type_and_rejects_injection_and_sanitizes_500() {
+        let (dir, router, _svc) = setup_router();
+
+        // Missing or text/plain Content-Type on JSON POST routes -> 415 Unsupported Media Type.
+        for (uri, body) in [
+            (
+                "/api/notifications",
+                r#"{"id":"x","source":"system","title":"Hi"}"#,
+            ),
+            ("/api/notifications/read-many", r#"{"ids":["x"]}"#),
+            (
+                "/api/weather/location/manual",
+                r#"{"locationId":"101280101"}"#,
+            ),
+            (
+                "/api/weather/refresh",
+                r#"{"latitude":23.13,"longitude":113.26}"#,
+            ),
+        ] {
+            let req_plain = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header("host", "127.0.0.1:8765")
+                .header("content-type", "text/plain")
+                .body(Body::from(body))
+                .unwrap();
+            assert_eq!(
+                router.clone().oneshot(req_plain).await.unwrap().status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "expected 415 for text/plain on {uri}"
+            );
+
+            let req_no_ct = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header("host", "127.0.0.1:8765")
+                .body(Body::from(body))
+                .unwrap();
+            assert_eq!(
+                router.clone().oneshot(req_no_ct).await.unwrap().status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "expected 415 for missing Content-Type on {uri}"
+            );
+        }
+
+        // Mail UID sequence-range injection (`1:99`) -> 400 Bad Request.
+        for (method, uri) in [
+            (Method::GET, "/api/mail/messages/1:99"),
+            (Method::POST, "/api/mail/messages/1:99/read"),
+            (Method::POST, "/api/mail/messages/1:99/unread"),
+        ] {
+            let (st, _, _) = call_json(&router, method, uri, None).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {uri}");
+        }
+
+        // GitHub path traversal (`../..`) and extreme date (`+262142-12-31`) -> 400 without panic.
+        let (st, _, _) = call_json(
+            &router,
+            Method::GET,
+            "/api/github/commits?repository=../..&date=2026-07-11",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, _) = call_json(
+            &router,
+            Method::GET,
+            "/api/github/contributions?date=+262142-12-31",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Sanitized HTTP 500: remove DB directory and pass a path inside a file so SQLite open fails.
+        let file_instead_of_dir = dir.path().join("not-a-dir");
+        std::fs::write(&file_instead_of_dir, b"x").unwrap();
+        let broken_db = Database::new(file_instead_of_dir.join("broken.db"));
+        let broken_svc = Arc::new(LocalApiService::with_dependencies(
+            broken_db,
+            Arc::new(MemoryConfigProvider::new(ServiceSettings::default())),
+            Arc::new(TestClock::new(1_784_116_800_000)),
+            Arc::new(MockMailTransport),
+            Arc::new(MockWeatherTransport),
+            Arc::new(MockGitHubTransport),
+        ));
+        let broken_router = build_router(broken_svc);
+        let (st, _, val) = call_json(&broken_router, Method::GET, "/api/notifications", None).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(val["detail"], "Internal server error");
+    }
+
+    #[tokio::test]
+    async fn serve_router_with_shutdown_stops_cleanly_on_signal() {
+        let (_dir, _router, svc) = setup_router();
+        let listener = bind_local_listener(0).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            serve_router_with_shutdown(listener, svc, async move {
+                let _ = rx.await;
+            })
+            .await
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{addr}/api/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let _ = tx.send(());
+        let outcome = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(outcome.is_ok());
     }
 }

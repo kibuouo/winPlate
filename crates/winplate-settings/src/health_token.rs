@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use rand::RngCore;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -42,7 +42,9 @@ pub fn is_usable_token(value: &str) -> bool {
 /// Generate a fresh 24-byte random base64url token (32 chars, no padding).
 pub fn generate_health_sync_token() -> String {
     let mut bytes = [0u8; HEALTH_SYNC_TOKEN_BYTES];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("OS CSPRNG unavailable");
     URL_SAFE_NO_PAD.encode(bytes)
 }
 

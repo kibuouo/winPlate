@@ -6,10 +6,12 @@ pub mod model;
 pub mod server;
 
 pub use firewall::{
-    build_add_rule_args, build_show_rule_args, ensure_current_exe_firewall_rule,
-    ensure_health_sync_firewall_rule, ensure_health_sync_firewall_rule_with,
-    inspect_health_sync_firewall_rule, parse_show_rule_output, resolve_firewall_port,
-    FirewallRuleInspection, FirewallRuleOutcome, HEALTH_SYNC_FIREWALL_RULE,
+    build_add_rule_args, build_delete_rule_args, build_show_rule_args,
+    ensure_current_exe_firewall_rule, ensure_health_sync_firewall_rule,
+    ensure_health_sync_firewall_rule_with, inspect_health_sync_firewall_rule,
+    parse_show_rule_output, resolve_firewall_port, resolve_netsh_executable,
+    resolve_netsh_executable_from, FirewallRuleInspection, FirewallRuleOutcome,
+    HEALTH_SYNC_FIREWALL_RULE,
 };
 pub use lan::{
     get_lan_ipv4_addresses, is_benchmark_or_proxy_fake_ipv4, is_cgnat_ipv4, is_link_local_ipv4,

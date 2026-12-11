@@ -2,14 +2,15 @@ use crate::lan::get_lan_ipv4_addresses;
 use crate::model::{
     build_health_pairing_payload, build_metric_freshness, format_timestamp_ms,
     merge_desktop_status_snapshot, normalize_desktop_status_snapshot, normalize_health_payload,
-    DesktopStatusSnapshot, ErrorResponse, HealthCheckResponse, HealthSyncConnectionState,
-    HealthSyncError, HealthSyncPayload, HealthSyncResponse, HealthSyncStatus,
-    DEFAULT_HEALTH_SYNC_PORT, HEALTH_SYNC_SCHEMA_VERSION, MAX_BODY_BYTES,
+    DesktopStatusSnapshot, ErrorResponse, HealthCheckResponse, HealthFreshness,
+    HealthSyncConnectionState, HealthSyncError, HealthSyncPayload, HealthSyncResponse,
+    HealthSyncStatus, DEFAULT_HEALTH_SYNC_PORT, HEALTH_SYNC_SCHEMA_VERSION, MAX_BODY_BYTES,
     MIN_HEALTH_SYNC_TOKEN_LEN, STALE_AFTER_MS,
 };
 use axum::body::{to_bytes, Body};
-use axum::extract::State;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
+use axum::http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -17,15 +18,18 @@ use chrono::{DateTime, Utc};
 use http_body_util::LengthLimitError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fs::{self, File};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 use winplate_core::health::{
     merge_heart_rate_history, normalize_heart_rate_history, HeartRatePoint, RawHeartRatePoint,
@@ -34,6 +38,13 @@ use winplate_settings::{load_or_create_health_sync_token, WinPlatePaths};
 
 const HEADER_HEALTH_TOKEN: &str = "x-winplate-health-token";
 const BROADCAST_CAPACITY: usize = 64;
+const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 32;
+const DEFAULT_AUTH_MAX_FAILURES: u32 = 5;
+const DEFAULT_AUTH_WINDOW_MS: i64 = 60_000;
+const DEFAULT_AUTH_BASE_LOCKOUT_MS: i64 = 30_000;
+const DEFAULT_AUTH_MAX_LOCKOUT_MS: i64 = 300_000;
+const MAX_RATE_LIMITER_IPS: usize = 1024;
 
 static WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -51,6 +62,11 @@ pub struct HealthSyncConfig {
     pub network_addresses_provider: Option<NetworkAddressesProvider>,
     pub now_fn: Option<NowMillisProvider>,
     pub on_update: Option<HealthUpdateCallback>,
+    pub body_read_timeout: Duration,
+    pub max_concurrent_requests: usize,
+    pub auth_max_failures: u32,
+    pub auth_window_ms: i64,
+    pub auth_base_lockout_ms: i64,
 }
 
 impl std::fmt::Debug for HealthSyncConfig {
@@ -60,6 +76,8 @@ impl std::fmt::Debug for HealthSyncConfig {
             .field("port", &self.port)
             .field("token", &"[REDACTED]")
             .field("history_file_path", &self.history_file_path)
+            .field("body_read_timeout", &self.body_read_timeout)
+            .field("max_concurrent_requests", &self.max_concurrent_requests)
             .finish()
     }
 }
@@ -75,6 +93,11 @@ impl HealthSyncConfig {
             network_addresses_provider: None,
             now_fn: None,
             on_update: None,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            auth_max_failures: DEFAULT_AUTH_MAX_FAILURES,
+            auth_window_ms: DEFAULT_AUTH_WINDOW_MS,
+            auth_base_lockout_ms: DEFAULT_AUTH_BASE_LOCKOUT_MS,
         }
     }
 
@@ -125,6 +148,31 @@ impl HealthSyncConfig {
         self.on_update = Some(callback);
         self
     }
+
+    /// Sets the request body read timeout for `/api/health/sync` (default `10s`).
+    pub fn with_body_read_timeout(mut self, timeout: Duration) -> Self {
+        self.body_read_timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Sets the maximum number of concurrent in-flight HTTP requests (default `32`).
+    pub fn with_max_concurrent_requests(mut self, max_requests: usize) -> Self {
+        self.max_concurrent_requests = max_requests.max(1);
+        self
+    }
+
+    /// Configures per-IP failed authentication rate limiting parameters.
+    pub fn with_auth_rate_limit(
+        mut self,
+        max_failures: u32,
+        window_ms: i64,
+        base_lockout_ms: i64,
+    ) -> Self {
+        self.auth_max_failures = max_failures.max(1);
+        self.auth_window_ms = window_ms.max(1);
+        self.auth_base_lockout_ms = base_lockout_ms.max(1);
+        self
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -151,6 +199,165 @@ struct ServerHandle {
     join_handle: JoinHandle<()>,
 }
 
+#[derive(Debug, Clone)]
+struct AuthAttemptEntry {
+    window_start_ms: i64,
+    last_seen_ms: i64,
+    failures: u32,
+    strikes: u32,
+    blocked_until_ms: Option<i64>,
+}
+
+struct AuthRateLimiter {
+    entries: HashMap<IpAddr, AuthAttemptEntry>,
+    max_failures: u32,
+    window_ms: i64,
+    base_lockout_ms: i64,
+    max_lockout_ms: i64,
+    max_entries: usize,
+}
+
+impl AuthRateLimiter {
+    fn new(max_failures: u32, window_ms: i64, base_lockout_ms: i64) -> Self {
+        let base_lockout_ms = base_lockout_ms.max(1);
+        Self {
+            entries: HashMap::new(),
+            max_failures: max_failures.max(1),
+            window_ms: window_ms.max(1),
+            base_lockout_ms,
+            max_lockout_ms: DEFAULT_AUTH_MAX_LOCKOUT_MS.max(base_lockout_ms),
+            max_entries: MAX_RATE_LIMITER_IPS,
+        }
+    }
+
+    fn check_allowed(&mut self, ip: IpAddr, now_ms: i64) -> Result<(), u64> {
+        let Some(entry) = self.entries.get_mut(&ip) else {
+            return Ok(());
+        };
+        if now_ms < entry.last_seen_ms {
+            entry.window_start_ms = now_ms;
+            entry.last_seen_ms = now_ms;
+            entry.failures = 0;
+            entry.strikes = 0;
+            entry.blocked_until_ms = None;
+            return Ok(());
+        }
+        if let Some(until) = entry.blocked_until_ms {
+            if now_ms < until {
+                entry.last_seen_ms = now_ms;
+                return Err(retry_after_seconds(until - now_ms));
+            }
+        }
+        Ok(())
+    }
+
+    fn record_success(&mut self, ip: IpAddr) {
+        self.entries.remove(&ip);
+    }
+
+    fn record_failure(&mut self, ip: IpAddr, now_ms: i64) -> Option<u64> {
+        self.purge_stale(now_ms);
+        if !self.entries.contains_key(&ip) && self.entries.len() >= self.max_entries {
+            if let Some(evict_ip) = self.select_eviction_candidate() {
+                self.entries.remove(&evict_ip);
+            }
+        }
+
+        let entry = self.entries.entry(ip).or_insert(AuthAttemptEntry {
+            window_start_ms: now_ms,
+            last_seen_ms: now_ms,
+            failures: 0,
+            strikes: 0,
+            blocked_until_ms: None,
+        });
+
+        if now_ms < entry.last_seen_ms {
+            entry.window_start_ms = now_ms;
+            entry.failures = 0;
+            entry.strikes = 0;
+            entry.blocked_until_ms = None;
+        } else if entry.blocked_until_ms.is_some_and(|until| now_ms >= until) {
+            entry.blocked_until_ms = None;
+            if now_ms.saturating_sub(entry.last_seen_ms) >= self.window_ms.saturating_mul(2) {
+                entry.strikes = 0;
+                entry.failures = 0;
+                entry.window_start_ms = now_ms;
+            }
+        } else if entry.strikes == 0
+            && now_ms.saturating_sub(entry.window_start_ms) >= self.window_ms
+        {
+            entry.window_start_ms = now_ms;
+            entry.failures = 0;
+        }
+
+        entry.last_seen_ms = now_ms;
+        entry.failures = entry.failures.saturating_add(1);
+
+        if entry.strikes > 0 || entry.failures > self.max_failures {
+            entry.strikes = entry.strikes.saturating_add(1).min(10);
+            let shift = (entry.strikes - 1).min(4);
+            let lockout_ms = self
+                .base_lockout_ms
+                .saturating_mul(1i64 << shift)
+                .min(self.max_lockout_ms);
+            entry.blocked_until_ms = Some(now_ms.saturating_add(lockout_ms));
+            return Some(retry_after_seconds(lockout_ms));
+        }
+
+        None
+    }
+
+    fn purge_stale(&mut self, now_ms: i64) {
+        let window_ms = self.window_ms;
+        self.entries.retain(|_, entry| {
+            if now_ms < entry.last_seen_ms {
+                return false;
+            }
+            if entry.blocked_until_ms.is_some_and(|until| now_ms < until) {
+                return true;
+            }
+            let ttl = if entry.strikes > 0 {
+                window_ms.saturating_mul(2)
+            } else {
+                window_ms
+            };
+            now_ms.saturating_sub(entry.last_seen_ms) < ttl
+        });
+    }
+
+    fn select_eviction_candidate(&self) -> Option<IpAddr> {
+        self.entries
+            .iter()
+            .min_by_key(|(_, entry)| {
+                let is_blocked = entry.blocked_until_ms.is_some();
+                (is_blocked, entry.last_seen_ms)
+            })
+            .map(|(ip, _)| *ip)
+    }
+
+    #[cfg(test)]
+    fn tracked_len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn retry_after_seconds(remaining_ms: i64) -> u64 {
+    let clamped = remaining_ms.max(1) as u64;
+    clamped.div_ceil(1000).max(1)
+}
+
+struct StatusParts {
+    bound_port: u16,
+    state: HealthSyncConnectionState,
+    last_received_at: Option<String>,
+    last_snapshot_id: Option<String>,
+    freshness: HealthFreshness,
+    heart_rate_history: Vec<HeartRatePoint>,
+    error: Option<String>,
+    snapshot: Option<HealthSyncPayload>,
+    desktop_status: Option<DesktopStatusSnapshot>,
+}
+
 struct HealthSyncInner {
     host: String,
     token: String,
@@ -158,9 +365,14 @@ struct HealthSyncInner {
     network_addresses_provider: NetworkAddressesProvider,
     now_fn: NowMillisProvider,
     on_update: Option<HealthUpdateCallback>,
+    body_read_timeout: Duration,
+    request_semaphore: Arc<Semaphore>,
+    auth_limiter: Mutex<AuthRateLimiter>,
     update_tx: broadcast::Sender<HealthSyncStatus>,
     state: Mutex<SyncState>,
     persist_lock: AsyncMutex<()>,
+    persist_in_flight: AtomicBool,
+    persist_dirty: AtomicBool,
     server_handle: AsyncMutex<Option<ServerHandle>>,
 }
 
@@ -186,6 +398,13 @@ impl HealthSyncServer {
             .now_fn
             .unwrap_or_else(|| Arc::new(|| Utc::now().timestamp_millis()));
         let (update_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let max_concurrent_requests = config.max_concurrent_requests.max(1);
+        let body_read_timeout = config.body_read_timeout.max(Duration::from_millis(1));
+        let auth_limiter = AuthRateLimiter::new(
+            config.auth_max_failures,
+            config.auth_window_ms,
+            config.auth_base_lockout_ms,
+        );
 
         let inner = Arc::new(HealthSyncInner {
             host: config.host,
@@ -194,6 +413,9 @@ impl HealthSyncServer {
             network_addresses_provider,
             now_fn,
             on_update: config.on_update,
+            body_read_timeout,
+            request_semaphore: Arc::new(Semaphore::new(max_concurrent_requests)),
+            auth_limiter: Mutex::new(auth_limiter),
             update_tx,
             state: Mutex::new(SyncState {
                 bound_port: config.port,
@@ -208,6 +430,8 @@ impl HealthSyncServer {
                 desktop_status: None,
             }),
             persist_lock: AsyncMutex::new(()),
+            persist_in_flight: AtomicBool::new(false),
+            persist_dirty: AtomicBool::new(false),
             server_handle: AsyncMutex::new(None),
         });
 
@@ -220,7 +444,7 @@ impl HealthSyncServer {
     pub async fn start(&self) -> Result<HealthSyncStatus, HealthSyncError> {
         let mut handle_guard = self.inner.server_handle.lock().await;
         if handle_guard.is_some() {
-            return Ok(self.get_status(false));
+            return Ok(self.get_status_async(false).await);
         }
 
         self.load_heart_rate_history().await;
@@ -238,7 +462,11 @@ impl HealthSyncServer {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let router = self.router();
         let join_handle = tokio::spawn(async move {
-            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+            let server = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
             });
             if let Err(err) = server.await {
@@ -252,7 +480,7 @@ impl HealthSyncServer {
         });
         drop(handle_guard);
 
-        let status = self.get_status(false);
+        let status = self.get_status_async(false).await;
         self.notify(status.clone());
         Ok(status)
     }
@@ -286,42 +514,41 @@ impl HealthSyncServer {
         self.inner.update_tx.subscribe()
     }
 
-    /// Builds an `axum::Router` backed by this server's shared state.
+    /// Builds an `axum::Router` backed by this server's shared state and concurrency limit.
     pub fn router(&self) -> Router {
         Router::new()
             .route("/health", get(handle_health))
             .route("/api/health/status", get(handle_status))
             .route("/api/health/sync", post(handle_sync))
             .fallback(handle_not_found)
+            .layer(middleware::from_fn_with_state(
+                self.clone(),
+                limit_concurrency,
+            ))
             .with_state(self.clone())
     }
 
     /// Returns the current [`HealthSyncStatus`], optionally including pairing credentials for the main UI.
+    ///
+    /// Resolves LAN addresses outside `state.lock()`.
     pub fn get_status(&self, include_pairing_token: bool) -> HealthSyncStatus {
-        let now_ms = (self.inner.now_fn)();
-        let (status, needs_persist) = {
-            let mut state = self.lock_state();
-            let raw: Vec<RawHeartRatePoint> = state
-                .heart_rate_history
-                .iter()
-                .cloned()
-                .map(Into::into)
-                .collect();
-            let normalized = normalize_heart_rate_history(&raw, now_ms);
-            let pruned = normalized.len() != state.heart_rate_history.len();
-            if pruned {
-                state.heart_rate_history = normalized;
-                state.history_revision += 1;
-            }
-            let status = self.build_status_locked(&state, now_ms, include_pairing_token);
-            (status, pruned)
-        };
-
+        let (parts, needs_persist) = self.snapshot_status_parts();
         if needs_persist {
             self.trigger_background_persist();
         }
+        let addresses = self.resolve_network_addresses_sync();
+        self.assemble_status(parts, addresses, include_pairing_token)
+    }
 
-        status
+    /// Async counterpart to [`HealthSyncServer::get_status`] that offloads LAN interface
+    /// enumeration onto `tokio::task::spawn_blocking` outside `state.lock()`.
+    pub async fn get_status_async(&self, include_pairing_token: bool) -> HealthSyncStatus {
+        let (parts, needs_persist) = self.snapshot_status_parts();
+        if needs_persist {
+            self.trigger_background_persist();
+        }
+        let addresses = self.resolve_network_addresses_async().await;
+        self.assemble_status(parts, addresses, include_pairing_token)
     }
 
     /// Validates, merges, and stores a desktop status snapshot published by the UI / backend,
@@ -340,14 +567,16 @@ impl HealthSyncServer {
         snapshot: DesktopStatusSnapshot,
     ) -> Option<DesktopStatusSnapshot> {
         let now_ms = (self.inner.now_fn)();
-        let (merged, status) = {
+        let (merged, parts) = {
             let mut state = self.lock_state();
             state.desktop_status =
                 merge_desktop_status_snapshot(Some(snapshot), state.desktop_status.take());
             let merged = state.desktop_status.clone();
-            let status = self.build_status_locked(&state, now_ms, false);
-            (merged, status)
+            let parts = extract_status_parts(&state, now_ms);
+            (merged, parts)
         };
+        let addresses = self.resolve_network_addresses_sync();
+        let status = self.assemble_status(parts, addresses, false);
         self.notify(status);
         merged
     }
@@ -360,6 +589,24 @@ impl HealthSyncServer {
         normalize_health_payload(input)
     }
 
+    fn snapshot_status_parts(&self) -> (StatusParts, bool) {
+        let now_ms = (self.inner.now_fn)();
+        let mut state = self.lock_state();
+        let raw: Vec<RawHeartRatePoint> = state
+            .heart_rate_history
+            .iter()
+            .cloned()
+            .map(Into::into)
+            .collect();
+        let normalized = normalize_heart_rate_history(&raw, now_ms);
+        let pruned = normalized.len() != state.heart_rate_history.len();
+        if pruned {
+            state.heart_rate_history = normalized;
+            state.history_revision += 1;
+        }
+        (extract_status_parts(&state, now_ms), pruned)
+    }
+
     fn lock_state(&self) -> std::sync::MutexGuard<'_, SyncState> {
         self.inner
             .state
@@ -367,24 +614,42 @@ impl HealthSyncServer {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn connection_urls(&self, port: u16) -> Vec<String> {
-        let mut addresses = (self.inner.network_addresses_provider)();
+    fn lock_auth_limiter(&self) -> std::sync::MutexGuard<'_, AuthRateLimiter> {
+        self.inner
+            .auth_limiter
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn resolve_network_addresses_sync(&self) -> Vec<String> {
+        (self.inner.network_addresses_provider)()
+    }
+
+    async fn resolve_network_addresses_async(&self) -> Vec<String> {
+        let provider = Arc::clone(&self.inner.network_addresses_provider);
+        match tokio::task::spawn_blocking(move || provider()).await {
+            Ok(addresses) => addresses,
+            Err(err) => {
+                tracing::warn!("LAN address enumeration task failed: {err}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn assemble_status(
+        &self,
+        parts: StatusParts,
+        mut addresses: Vec<String>,
+        include_pairing_token: bool,
+    ) -> HealthSyncStatus {
         if addresses.is_empty() {
             addresses.push("127.0.0.1".to_string());
         }
-        addresses
+        let port = parts.bound_port;
+        let connection_urls: Vec<String> = addresses
             .into_iter()
             .map(|address| format!("http://{address}:{port}/api/health/sync"))
-            .collect()
-    }
-
-    fn build_status_locked(
-        &self,
-        state: &SyncState,
-        now_ms: i64,
-        include_pairing_token: bool,
-    ) -> HealthSyncStatus {
-        let connection_urls = self.connection_urls(state.bound_port);
+            .collect();
         let pairing_payloads = if include_pairing_token {
             Some(
                 connection_urls
@@ -398,14 +663,14 @@ impl HealthSyncServer {
 
         HealthSyncStatus {
             schema_version: HEALTH_SYNC_SCHEMA_VERSION,
-            state: compute_connection_state(state, now_ms),
-            last_received_at: state.last_received_at.clone(),
-            last_snapshot_id: state.last_snapshot_id.clone(),
-            freshness: build_metric_freshness(state.snapshot.as_ref(), now_ms),
-            heart_rate_history: state.heart_rate_history.clone(),
-            error: state.last_error.clone(),
-            snapshot: state.snapshot.clone(),
-            desktop_status: state.desktop_status.clone(),
+            state: parts.state,
+            last_received_at: parts.last_received_at,
+            last_snapshot_id: parts.last_snapshot_id,
+            freshness: parts.freshness,
+            heart_rate_history: parts.heart_rate_history,
+            error: parts.error,
+            snapshot: parts.snapshot,
+            desktop_status: parts.desktop_status,
             connection_urls,
             pairing_token: if include_pairing_token {
                 Some(self.inner.token.clone())
@@ -431,6 +696,30 @@ impl HealthSyncServer {
             return false;
         };
         constant_time_eq(token.as_bytes(), self.inner.token.as_bytes())
+    }
+
+    fn authenticate_request(&self, headers: &HeaderMap, peer_ip: IpAddr) -> Result<(), Response> {
+        let now_ms = (self.inner.now_fn)();
+        {
+            let mut limiter = self.lock_auth_limiter();
+            if let Err(retry_secs) = limiter.check_allowed(peer_ip, now_ms) {
+                return Err(too_many_requests_response(retry_secs));
+            }
+        }
+
+        if self.is_authorized(headers) {
+            self.lock_auth_limiter().record_success(peer_ip);
+            return Ok(());
+        }
+
+        let lockout_secs = self.lock_auth_limiter().record_failure(peer_ip, now_ms);
+        match lockout_secs {
+            Some(retry_secs) => Err(too_many_requests_response(retry_secs)),
+            None => Err(error_response(
+                StatusCode::UNAUTHORIZED,
+                "invalid pairing token",
+            )),
+        }
     }
 
     async fn load_heart_rate_history(&self) {
@@ -465,14 +754,63 @@ impl HealthSyncServer {
         if self.inner.history_file_path.is_none() {
             return;
         }
+        self.inner.persist_dirty.store(true, Ordering::SeqCst);
+
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if self
+                .inner
+                .persist_in_flight
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+
             let server = self.clone();
             handle.spawn(async move {
-                if let Err(err) = server.persist_latest_history().await {
-                    tracing::warn!("failed to persist pruned heart-rate history: {err}");
+                struct InFlightGuard<'a> {
+                    flag: &'a AtomicBool,
+                    armed: bool,
+                }
+                impl Drop for InFlightGuard<'_> {
+                    fn drop(&mut self) {
+                        if self.armed {
+                            self.flag.store(false, Ordering::SeqCst);
+                        }
+                    }
+                }
+
+                let mut guard = InFlightGuard {
+                    flag: &server.inner.persist_in_flight,
+                    armed: true,
+                };
+                loop {
+                    server.inner.persist_dirty.store(false, Ordering::SeqCst);
+                    if let Err(err) = server.persist_latest_history().await {
+                        tracing::warn!("failed to persist pruned heart-rate history: {err}");
+                    }
+                    if !server.inner.persist_dirty.load(Ordering::SeqCst) {
+                        guard.armed = false;
+                        server
+                            .inner
+                            .persist_in_flight
+                            .store(false, Ordering::SeqCst);
+                        if server.inner.persist_dirty.load(Ordering::SeqCst)
+                            && server
+                                .inner
+                                .persist_in_flight
+                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                        {
+                            guard.armed = true;
+                            continue;
+                        }
+                        break;
+                    }
                 }
             });
         } else if let Some(path) = self.inner.history_file_path.clone() {
+            self.inner.persist_dirty.store(false, Ordering::SeqCst);
             let snapshot = {
                 let state = self.lock_state();
                 if state.history_revision == state.persisted_revision {
@@ -511,6 +849,20 @@ impl HealthSyncServer {
         let mut state = self.lock_state();
         state.persisted_revision = state.persisted_revision.max(revision);
         Ok(())
+    }
+}
+
+fn extract_status_parts(state: &SyncState, now_ms: i64) -> StatusParts {
+    StatusParts {
+        bound_port: state.bound_port,
+        state: compute_connection_state(state, now_ms),
+        last_received_at: state.last_received_at.clone(),
+        last_snapshot_id: state.last_snapshot_id.clone(),
+        freshness: build_metric_freshness(state.snapshot.as_ref(), now_ms),
+        heart_rate_history: state.heart_rate_history.clone(),
+        error: state.last_error.clone(),
+        snapshot: state.snapshot.clone(),
+        desktop_status: state.desktop_status.clone(),
     }
 }
 
@@ -621,14 +973,55 @@ fn parse_socket_addr(host: &str, port: u16) -> Result<SocketAddr, HealthSyncErro
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
+    let left_digest = Sha256::digest(left);
+    let right_digest = Sha256::digest(right);
     let mut diff = 0u8;
-    for (&a, &b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
+    for (&a, &b) in left_digest.iter().zip(right_digest.iter()) {
+        diff |= std::hint::black_box(a) ^ std::hint::black_box(b);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
+}
+
+struct PeerIp(IpAddr);
+
+impl<S> FromRequestParts<S> for PeerIp
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| normalize_peer_ip(addr.ip()))
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        Ok(Self(ip))
+    }
+}
+
+fn normalize_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+async fn limit_concurrency(
+    State(server): State<HealthSyncServer>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Ok(_permit) = Arc::clone(&server.inner.request_semaphore).try_acquire_owned() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many concurrent health sync requests",
+        );
+    };
+    next.run(req).await
 }
 
 fn no_store_json<T: Serialize>(status: StatusCode, payload: &T) -> Response {
@@ -648,24 +1041,40 @@ fn error_response(status: StatusCode, detail: impl Into<String>) -> Response {
     )
 }
 
+fn too_many_requests_response(retry_after_secs: u64) -> Response {
+    let mut response = error_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too many failed authentication attempts",
+    );
+    if let Ok(value) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
 async fn handle_health() -> Response {
     no_store_json(StatusCode::OK, &HealthCheckResponse { status: "ok" })
 }
 
-async fn handle_status(State(server): State<HealthSyncServer>, headers: HeaderMap) -> Response {
-    if !server.is_authorized(&headers) {
-        return error_response(StatusCode::UNAUTHORIZED, "invalid pairing token");
+async fn handle_status(
+    State(server): State<HealthSyncServer>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = server.authenticate_request(&headers, peer_ip) {
+        return response;
     }
-    no_store_json(StatusCode::OK, &server.get_status(false))
+    no_store_json(StatusCode::OK, &server.get_status_async(false).await)
 }
 
 async fn handle_sync(
     State(server): State<HealthSyncServer>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if !server.is_authorized(&headers) {
-        return error_response(StatusCode::UNAUTHORIZED, "invalid pairing token");
+    if let Err(response) = server.authenticate_request(&headers, peer_ip) {
+        return response;
     }
 
     if let Some(len_header) = headers.get(header::CONTENT_LENGTH) {
@@ -676,34 +1085,53 @@ async fn handle_sync(
                         &server,
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "health payload is too large",
-                    );
+                    )
+                    .await;
                 }
             }
         }
     }
 
-    let raw_bytes = match to_bytes(body, MAX_BODY_BYTES).await {
-        Ok(bytes) => bytes,
-        Err(err) => {
+    let raw_bytes = match tokio::time::timeout(
+        server.inner.body_read_timeout,
+        to_bytes(body, MAX_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
             if is_length_limit_error(&err) {
                 return record_sync_error(
                     &server,
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "health payload is too large",
-                );
+                )
+                .await;
             }
-            return record_sync_error(&server, StatusCode::BAD_REQUEST, err.to_string());
+            return record_sync_error(&server, StatusCode::BAD_REQUEST, err.to_string()).await;
+        }
+        Err(_) => {
+            return record_sync_error(
+                &server,
+                StatusCode::REQUEST_TIMEOUT,
+                "health request body timed out",
+            )
+            .await;
         }
     };
 
     let raw_json: Value = match serde_json::from_slice(&raw_bytes) {
         Ok(value) => value,
-        Err(err) => return record_sync_error(&server, StatusCode::BAD_REQUEST, err.to_string()),
+        Err(err) => {
+            return record_sync_error(&server, StatusCode::BAD_REQUEST, err.to_string()).await
+        }
     };
 
     let payload = match normalize_health_payload(&raw_json) {
         Ok(payload) => payload,
-        Err(err) => return record_sync_error(&server, StatusCode::BAD_REQUEST, err.to_string()),
+        Err(err) => {
+            return record_sync_error(&server, StatusCode::BAD_REQUEST, err.to_string()).await
+        }
     };
 
     let now_ms = (server.inner.now_fn)();
@@ -727,8 +1155,8 @@ async fn handle_sync(
                 received_at: state.last_received_at.clone(),
                 desktop_status: state.desktop_status.clone(),
             };
-            let status = server.build_status_locked(&state, now_ms, false);
-            SyncOutcome::Duplicate { response, status }
+            let parts = extract_status_parts(&state, now_ms);
+            SyncOutcome::Duplicate { response, parts }
         } else if matches!((current_sent_at, incoming_sent_at), (Some(curr), Some(inc)) if inc < curr)
         {
             SyncOutcome::Older {
@@ -741,19 +1169,21 @@ async fn handle_sync(
                 },
             }
         } else {
-            apply_accepted_snapshot(&server, &mut state, payload, now_ms)
+            apply_accepted_snapshot(&mut state, payload, now_ms)
         }
     };
 
     match outcome {
-        SyncOutcome::Duplicate { response, status } => {
+        SyncOutcome::Duplicate { response, parts } => {
+            let addresses = server.resolve_network_addresses_async().await;
+            let status = server.assemble_status(parts, addresses, false);
             server.notify(status);
             no_store_json(StatusCode::OK, &response)
         }
         SyncOutcome::Older { response } => no_store_json(StatusCode::OK, &response),
         SyncOutcome::Accepted {
             response,
-            status,
+            parts,
             history_changed,
         } => {
             if history_changed {
@@ -761,6 +1191,8 @@ async fn handle_sync(
                     tracing::warn!("failed to persist heart-rate history: {err}");
                 }
             }
+            let addresses = server.resolve_network_addresses_async().await;
+            let status = server.assemble_status(parts, addresses, false);
             server.notify(status);
             no_store_json(StatusCode::OK, &response)
         }
@@ -770,20 +1202,19 @@ async fn handle_sync(
 enum SyncOutcome {
     Duplicate {
         response: HealthSyncResponse,
-        status: HealthSyncStatus,
+        parts: StatusParts,
     },
     Older {
         response: HealthSyncResponse,
     },
     Accepted {
         response: HealthSyncResponse,
-        status: HealthSyncStatus,
+        parts: StatusParts,
         history_changed: bool,
     },
 }
 
 fn apply_accepted_snapshot(
-    server: &HealthSyncServer,
     state: &mut SyncState,
     payload: HealthSyncPayload,
     now_ms: i64,
@@ -807,26 +1238,28 @@ fn apply_accepted_snapshot(
         received_at: state.last_received_at.clone(),
         desktop_status: state.desktop_status.clone(),
     };
-    let status = server.build_status_locked(state, now_ms, false);
+    let parts = extract_status_parts(state, now_ms);
     SyncOutcome::Accepted {
         response,
-        status,
+        parts,
         history_changed,
     }
 }
 
-fn record_sync_error(
+async fn record_sync_error(
     server: &HealthSyncServer,
     status_code: StatusCode,
     message: impl Into<String>,
 ) -> Response {
     let message = message.into();
     let now_ms = (server.inner.now_fn)();
-    let status = {
+    let parts = {
         let mut state = server.lock_state();
         state.last_error = Some(message.clone());
-        server.build_status_locked(&state, now_ms, false)
+        extract_status_parts(&state, now_ms)
     };
+    let addresses = server.resolve_network_addresses_async().await;
+    let status = server.assemble_status(parts, addresses, false);
     server.notify(status);
     error_response(status_code, message)
 }
@@ -1432,5 +1865,338 @@ mod tests {
             cfg1.history_file_path.as_deref(),
             Some(paths.health_heart_rate_history_path().as_path())
         );
+    }
+
+    #[test]
+    fn constant_time_eq_compares_hashes_without_length_short_circuit() {
+        assert!(constant_time_eq(b"secret-token-1234", b"secret-token-1234"));
+        assert!(!constant_time_eq(
+            b"secret-token-1234",
+            b"secret-token-1235"
+        ));
+        assert!(!constant_time_eq(b"short", b"much-longer-secret-token"));
+        assert!(!constant_time_eq(b"", b"non-empty"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn auth_rate_limiter_enforces_backoff_cleans_stale_and_bounds_map() {
+        let mut limiter = AuthRateLimiter::new(3, 10_000, 5_000);
+        let ip1 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11));
+
+        // 3 allowed failures before lockout triggers on 4th failure.
+        assert!(limiter.check_allowed(ip1, 1_000).is_ok());
+        assert_eq!(limiter.record_failure(ip1, 1_000), None);
+        assert_eq!(limiter.record_failure(ip1, 2_000), None);
+        assert_eq!(limiter.record_failure(ip1, 3_000), None);
+        let retry = limiter.record_failure(ip1, 4_000);
+        assert_eq!(retry, Some(5));
+
+        // Blocked during lockout window; unrelated IP unaffected.
+        assert_eq!(limiter.check_allowed(ip1, 6_500), Err(3));
+        assert!(limiter.check_allowed(ip2, 6_500).is_ok());
+
+        // Lockout expires; subsequent failure escalates backoff (5s -> 10s).
+        assert!(limiter.check_allowed(ip1, 9_000).is_ok());
+        assert_eq!(limiter.record_failure(ip1, 9_500), Some(10));
+
+        // Successful auth clears failure history once lockout passes.
+        assert!(limiter.check_allowed(ip1, 19_500).is_ok());
+        limiter.record_success(ip1);
+        assert!(limiter.check_allowed(ip1, 19_500).is_ok());
+
+        // Stale entries are purged after window expiry and map stays bounded.
+        limiter.max_entries = 4;
+        for octet in 1..=10u8 {
+            let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, octet));
+            limiter.record_failure(ip, 30_000 + i64::from(octet));
+        }
+        assert!(limiter.tracked_len() <= 4);
+
+        // Advance past window_ms: recording one new IP purges stale entries.
+        let fresh_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1));
+        limiter.record_failure(fresh_ip, 50_000);
+        assert_eq!(limiter.tracked_len(), 1);
+    }
+
+    #[tokio::test]
+    async fn http_endpoints_rate_limit_repeated_failed_auth_with_429() {
+        let now_ms = Arc::new(AtomicI64::new(1_000_000));
+        let now_clone = Arc::clone(&now_ms);
+        let server = HealthSyncServer::new(
+            HealthSyncConfig::new(TEST_TOKEN)
+                .with_host("127.0.0.1")
+                .with_port(0)
+                .with_now_fn(Arc::new(move || now_clone.load(Ordering::SeqCst)))
+                .with_auth_rate_limit(3, 60_000, 15_000),
+        )
+        .unwrap();
+        server.start().await.unwrap();
+        let port = server.bound_port();
+        let client = test_client();
+
+        for _ in 0..3 {
+            let resp = client
+                .get(format!("http://127.0.0.1:{port}/api/health/status"))
+                .header("X-WinPlate-Health-Token", "wrong-token")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 401);
+        }
+
+        // 4th failure triggers 429 with Retry-After header.
+        let limited = client
+            .get(format!("http://127.0.0.1:{port}/api/health/status"))
+            .header("X-WinPlate-Health-Token", "wrong-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), 429);
+        assert_eq!(
+            limited
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("15")
+        );
+
+        // Even a valid token is rejected with 429 while IP is locked out.
+        let blocked_valid = client
+            .get(format!("http://127.0.0.1:{port}/api/health/status"))
+            .header("X-WinPlate-Health-Token", TEST_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_valid.status(), 429);
+
+        // Advancing clock past lockout allows valid auth and clears IP state.
+        now_ms.fetch_add(16_000, Ordering::SeqCst);
+        let recovered = client
+            .get(format!("http://127.0.0.1:{port}/api/health/status"))
+            .header("X-WinPlate-Health-Token", TEST_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(recovered.status(), 200);
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn slowloris_body_times_out_with_408_without_stalling_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = HealthSyncServer::new(
+            HealthSyncConfig::new(TEST_TOKEN)
+                .with_host("127.0.0.1")
+                .with_port(0)
+                .with_body_read_timeout(Duration::from_millis(80)),
+        )
+        .unwrap();
+        server.start().await.unwrap();
+        let port = server.bound_port();
+
+        let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        let req = format!(
+            "POST /api/health/sync HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             X-WinPlate-Health-Token: {TEST_TOKEN}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: 100\r\n\
+             Connection: close\r\n\r\n\
+             {{\"schemaVersion\":2"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut resp_buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut resp_buf))
+            .await
+            .expect("server must respond before test deadline")
+            .unwrap();
+        let resp_text = String::from_utf8_lossy(&resp_buf);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 408 "),
+            "expected 408 Request Timeout, got: {resp_text}"
+        );
+        assert!(resp_text.contains("timed out"));
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn enforces_concurrency_limit_with_503_and_recovers() {
+        use tokio::io::AsyncWriteExt;
+
+        let server = HealthSyncServer::new(
+            HealthSyncConfig::new(TEST_TOKEN)
+                .with_host("127.0.0.1")
+                .with_port(0)
+                .with_body_read_timeout(Duration::from_secs(2))
+                .with_max_concurrent_requests(2),
+        )
+        .unwrap();
+        server.start().await.unwrap();
+        let port = server.bound_port();
+
+        // Hold 2 in-flight slots with incomplete request bodies.
+        let mut holders = Vec::new();
+        for _ in 0..2 {
+            let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+                .await
+                .unwrap();
+            let req = format!(
+                "POST /api/health/sync HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 X-WinPlate-Health-Token: {TEST_TOKEN}\r\n\
+                 Content-Length: 64\r\n\r\n\
+                 {{"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            holders.push(stream);
+        }
+
+        // Wait briefly until both holders have acquired semaphore permits.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while server.inner.request_semaphore.available_permits() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both requests should acquire concurrency permits");
+
+        let client = test_client();
+        let shed = client
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(shed.status(), 503);
+
+        // Close held connections to release permits, then verify recovery.
+        drop(holders);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while server.inner.request_semaphore.available_permits() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("permits should be released after connection drop");
+
+        let ok = client
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+
+        server.stop().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn offloads_lan_address_enumeration_to_spawn_blocking_outside_state_lock() {
+        let runtime_thread_id = std::thread::current().id();
+        let server_cell: Arc<Mutex<Option<HealthSyncServer>>> = Arc::new(Mutex::new(None));
+        let server_cell_clone = Arc::clone(&server_cell);
+        let saw_blocking_thread = Arc::new(AtomicBool::new(false));
+        let saw_blocking_clone = Arc::clone(&saw_blocking_thread);
+
+        let provider: NetworkAddressesProvider = Arc::new(move || {
+            // Must run on a Tokio blocking pool thread, NOT the current_thread executor thread.
+            if std::thread::current().id() != runtime_thread_id {
+                saw_blocking_clone.store(true, Ordering::SeqCst);
+            }
+            // Must NOT hold `state.lock()` while enumerating LAN addresses.
+            if let Some(srv) = server_cell_clone.lock().unwrap().as_ref() {
+                let guard = srv
+                    .inner
+                    .state
+                    .try_lock()
+                    .expect("state mutex must not be locked during network_addresses_provider");
+                assert!(guard.bound_port > 0);
+            }
+            vec!["192.168.1.77".to_string()]
+        });
+
+        let server = HealthSyncServer::new(
+            HealthSyncConfig::new(TEST_TOKEN)
+                .with_host("127.0.0.1")
+                .with_port(0)
+                .with_network_addresses_provider(provider),
+        )
+        .unwrap();
+        *server_cell.lock().unwrap() = Some(server.clone());
+
+        server.start().await.unwrap();
+        assert!(saw_blocking_thread.load(Ordering::SeqCst));
+
+        saw_blocking_thread.store(false, Ordering::SeqCst);
+        let port = server.bound_port();
+        let client = test_client();
+        let resp = client
+            .get(format!("http://127.0.0.1:{port}/api/health/status"))
+            .header("X-WinPlate-Health-Token", TEST_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(saw_blocking_thread.load(Ordering::SeqCst));
+
+        *server_cell.lock().unwrap() = None;
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn background_persist_coalesces_dirty_updates() {
+        let dir = TempDirGuard::new("coalesce");
+        let history_path = dir.path.join("health-heart-rate-history.json");
+        let now_ms = Utc::now().timestamp_millis();
+        let server = HealthSyncServer::new(
+            HealthSyncConfig::new(TEST_TOKEN)
+                .with_host("127.0.0.1")
+                .with_port(0)
+                .with_history_file_path(&history_path)
+                .with_now_fn(Arc::new(move || now_ms)),
+        )
+        .unwrap();
+
+        {
+            let mut state = server.lock_state();
+            state.heart_rate_history = vec![HeartRatePoint {
+                sample_at: format_timestamp_ms(now_ms).unwrap(),
+                heart_rate: 72.0,
+            }];
+            state.history_revision = 1;
+        }
+
+        // Trigger multiple rapid background persists concurrently.
+        for _ in 0..16 {
+            server.trigger_background_persist();
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let done = {
+                    let state = server.lock_state();
+                    state.persisted_revision >= 1
+                        && !server.inner.persist_in_flight.load(Ordering::SeqCst)
+                };
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("coalesced background persist should finish");
+
+        let persisted: Value =
+            serde_json::from_str(&fs::read_to_string(&history_path).unwrap()).unwrap();
+        assert_eq!(persisted["points"][0]["heartRate"], 72.0);
     }
 }

@@ -1,6 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ use crate::notifications::{NotificationManager, PublishNotification};
 
 pub const QWEATHER_CACHE_SECONDS: i64 = 600;
 pub const QWEATHER_CACHE_MS: i64 = QWEATHER_CACHE_SECONDS * 1000;
+pub const QWEATHER_CACHE_MAX_ENTRIES: usize = 64;
 pub const QWEATHER_MONTHLY_LIMIT: i64 = 50_000;
 pub const QWEATHER_DEFAULT_API_HOST: &str = "devapi.qweather.com";
 pub const QWEATHER_JWT_UNCONFIGURED_ERROR: &str = "QWeather JWT 项目 ID、凭据 ID 或私钥尚未配置";
@@ -465,6 +467,101 @@ pub fn weather_raw_color_token(alert: &Map<String, Value>) -> Option<String> {
     None
 }
 
+/// Validate `qweather_api_host` strictly as a bare RFC-compliant hostname without scheme,
+/// userinfo, port, path, query, fragment, whitespace, or empty labels.
+pub fn validate_qweather_api_host(raw: &str) -> Result<String, LocalApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(QWEATHER_DEFAULT_API_HOST.to_string());
+    }
+    if trimmed.len() > 253
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#' | b':')
+        })
+    {
+        return Err(LocalApiError::Validation(
+            "QWeather API Host 格式无效".to_string(),
+        ));
+    }
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(LocalApiError::Validation(
+                "QWeather API Host 格式无效".to_string(),
+            ));
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric()
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return Err(LocalApiError::Validation(
+                "QWeather API Host 格式无效".to_string(),
+            ));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+#[derive(Debug)]
+struct BoundedWeatherCache {
+    entries: HashMap<String, (i64, Value)>,
+    order: VecDeque<String>,
+    max_entries: usize,
+}
+
+impl BoundedWeatherCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn get(&self, key: &str) -> Option<&(i64, Value)> {
+        self.entries.get(key)
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn touch(&mut self, key: &str) {
+        if self.entries.contains_key(key) {
+            self.order.retain(|existing| existing != key);
+            self.order.push_back(key.to_string());
+        }
+    }
+
+    fn insert(&mut self, key: String, value: (i64, Value)) {
+        self.order.retain(|existing| existing != &key);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+        while self.entries.len() > self.max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 /// Weather & QWeather alert service encapsulating caching, usage accounting, and versioned location writes.
 #[derive(Clone)]
 pub struct WeatherService {
@@ -473,8 +570,9 @@ pub struct WeatherService {
     clock: Arc<dyn Clock>,
     notifications: NotificationManager,
     transport: Arc<dyn WeatherHttpTransport>,
-    cache: Arc<Mutex<HashMap<String, (i64, Value)>>>,
-    location_version: Arc<Mutex<u64>>,
+    cache: Arc<Mutex<BoundedWeatherCache>>,
+    location_version: Arc<AtomicU64>,
+    location_write_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl WeatherService {
@@ -491,8 +589,11 @@ impl WeatherService {
             clock,
             notifications,
             transport,
-            cache: Arc::new(Mutex::new(HashMap::new())),
-            location_version: Arc::new(Mutex::new(0)),
+            cache: Arc::new(Mutex::new(BoundedWeatherCache::new(
+                QWEATHER_CACHE_MAX_ENTRIES,
+            ))),
+            location_version: Arc::new(AtomicU64::new(0)),
+            location_write_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -545,33 +646,34 @@ impl WeatherService {
         }))
     }
 
-    fn normalized_api_host(&self) -> String {
+    fn validated_api_host(&self) -> Result<String, LocalApiError> {
         let settings = self.config.effective_service_settings();
-        let host = settings
-            .qweather_api_host
-            .trim()
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_end_matches('/');
-        if host.is_empty() {
-            QWEATHER_DEFAULT_API_HOST.to_string()
-        } else {
-            host.to_string()
-        }
+        validate_qweather_api_host(&settings.qweather_api_host)
     }
 
-    fn build_qweather_url(&self, path: &str, params: &[(&str, &str)]) -> String {
-        let host = self.normalized_api_host();
+    fn build_qweather_url(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+    ) -> Result<String, LocalApiError> {
+        let host = self.validated_api_host()?;
         if params.is_empty() {
-            format!("https://{host}{path}")
+            Ok(format!("https://{host}{path}"))
         } else {
             let mut serializer = url::form_urlencoded::Serializer::new(String::new());
             for (k, v) in params {
                 serializer.append_pair(k, v);
             }
             let query = serializer.finish();
-            format!("https://{host}{path}?{query}")
+            Ok(format!("https://{host}{path}?{query}"))
         }
+    }
+
+    async fn record_qweather_request_async(&self) -> Result<(), LocalApiError> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.record_qweather_request())
+            .await
+            .map_err(|err| LocalApiError::Internal(format!("Weather usage task panicked: {err}")))?
     }
 
     pub async fn qweather_request(
@@ -586,8 +688,8 @@ impl WeatherService {
                 "QWEATHER_API_KEY is not configured".to_string(),
             ));
         }
-        let url = self.build_qweather_url(path, params);
-        self.record_qweather_request()?;
+        let url = self.build_qweather_url(path, params)?;
+        self.record_qweather_request_async().await?;
         let response = self
             .transport
             .get(
@@ -643,9 +745,9 @@ impl WeatherService {
         }
 
         let now_secs = self.clock.now_ms() / 1000;
+        let url = self.build_qweather_url(path, params)?;
         let token = sign_qweather_jwt(project_id, credential_id, private_key, now_secs)?;
-        let url = self.build_qweather_url(path, params);
-        self.record_qweather_request()?;
+        self.record_qweather_request_async().await?;
         let response = self
             .transport
             .get(&url, WeatherAuthKind::Jwt, &token, Duration::from_secs(10))
@@ -1210,11 +1312,19 @@ impl WeatherService {
 
         let now_ms = self.clock.now_ms();
         let cached = {
-            let guard = self
+            let mut guard = self
                 .cache
                 .lock()
                 .map_err(|_| LocalApiError::Internal("Weather cache lock poisoned".to_string()))?;
-            guard.get(&query).cloned()
+            let hit = guard.get(&query).cloned();
+            if !force {
+                if let Some((cached_ms, _)) = hit {
+                    if now_ms.saturating_sub(cached_ms) < QWEATHER_CACHE_MS {
+                        guard.touch(&query);
+                    }
+                }
+            }
+            hit
         };
 
         if !force {
@@ -1304,7 +1414,10 @@ impl WeatherService {
     }
 
     pub async fn current_weather_status(&self, force: bool) -> Result<Value, LocalApiError> {
-        let stored = self.read_weather_location()?;
+        let this = self.clone();
+        let stored = tokio::task::spawn_blocking(move || this.read_weather_location())
+            .await
+            .map_err(|err| LocalApiError::Internal(format!("Weather db task panicked: {err}")))??;
         let env_loc = self.config.qweather_location();
         let query = stored
             .as_ref()
@@ -1368,11 +1481,7 @@ impl WeatherService {
     }
 
     pub fn begin_location_change(&self) -> Result<u64, LocalApiError> {
-        let mut guard = self.location_version.lock().map_err(|_| {
-            LocalApiError::Internal("Weather location version lock poisoned".to_string())
-        })?;
-        *guard += 1;
-        Ok(*guard)
+        Ok(self.location_version.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1388,10 +1497,7 @@ impl WeatherService {
         name: Option<&str>,
         adm1: Option<&str>,
     ) -> Result<(), LocalApiError> {
-        let guard = self.location_version.lock().map_err(|_| {
-            LocalApiError::Internal("Weather location version lock poisoned".to_string())
-        })?;
-        if version == *guard {
+        if version == self.location_version.load(Ordering::SeqCst) {
             self.persist_weather_location(
                 latitude,
                 longitude,
@@ -1404,6 +1510,49 @@ impl WeatherService {
             )?;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_current_weather_location_async(
+        &self,
+        version: u64,
+        latitude: Option<f64>,
+        longitude: Option<f64>,
+        display_location: Option<&str>,
+        source: &str,
+        query: Option<&str>,
+        location_id: Option<&str>,
+        name: Option<&str>,
+        adm1: Option<&str>,
+    ) -> Result<(), LocalApiError> {
+        let _gate = self.location_write_gate.lock().await;
+        if version != self.location_version.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let this = self.clone();
+        let display_location = display_location.map(ToOwned::to_owned);
+        let source = source.to_string();
+        let query = query.map(ToOwned::to_owned);
+        let location_id = location_id.map(ToOwned::to_owned);
+        let name = name.map(ToOwned::to_owned);
+        let adm1 = adm1.map(ToOwned::to_owned);
+        tokio::task::spawn_blocking(move || {
+            if version != this.location_version.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            this.persist_weather_location(
+                latitude,
+                longitude,
+                display_location.as_deref(),
+                &source,
+                query.as_deref(),
+                location_id.as_deref(),
+                name.as_deref(),
+                adm1.as_deref(),
+            )
+        })
+        .await
+        .map_err(|err| LocalApiError::Internal(format!("Weather db task panicked: {err}")))?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1557,7 +1706,7 @@ impl WeatherService {
         let resolved_adm1 = resolved.and_then(|r| r.get("adm1")).and_then(Value::as_str);
         let display_loc = data.get("location").and_then(Value::as_str);
         let loc_id = data.get("locationId").and_then(Value::as_str);
-        self.persist_current_weather_location(
+        self.persist_current_weather_location_async(
             location_version,
             Some(loc.latitude),
             Some(loc.longitude),
@@ -1567,7 +1716,8 @@ impl WeatherService {
             loc_id,
             resolved_name,
             resolved_adm1,
-        )?;
+        )
+        .await?;
         Ok(data)
     }
 
@@ -1614,7 +1764,7 @@ impl WeatherService {
             )
             .await?;
 
-        self.persist_current_weather_location(
+        self.persist_current_weather_location_async(
             location_version,
             location.latitude,
             location.longitude,
@@ -1624,7 +1774,8 @@ impl WeatherService {
             Some(location_id),
             location.name.as_deref(),
             location.adm1.as_deref(),
-        )?;
+        )
+        .await?;
         Ok(data)
     }
 
@@ -1636,7 +1787,13 @@ impl WeatherService {
         let (lat, lon, display_location, loc_query) = match (latitude, longitude) {
             (Some(lat), Some(lon)) => (lat, lon, String::new(), qweather_coord_query(lon, lat)),
             _ => {
-                let Some(stored) = self.read_weather_location()? else {
+                let this = self.clone();
+                let stored_opt = tokio::task::spawn_blocking(move || this.read_weather_location())
+                    .await
+                    .map_err(|err| {
+                        LocalApiError::Internal(format!("Weather db task panicked: {err}"))
+                    })??;
+                let Some(stored) = stored_opt else {
                     return Ok(json!({
                         "source": "qweather",
                         "availability": "unavailable",
@@ -1677,8 +1834,20 @@ impl WeatherService {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
+        struct AlertPublishOp {
+            notification_id: String,
+            family_key: Option<String>,
+            settle_family: bool,
+            title: String,
+            message: String,
+            level: &'static str,
+            created_at: Option<i64>,
+            metadata: Map<String, Value>,
+        }
+
         let mut normalized: Vec<Value> = Vec::new();
         let mut current_notification_ids: HashSet<String> = HashSet::new();
+        let mut publish_ops: Vec<AlertPublishOp> = Vec::new();
 
         for alert_val in raw_alerts {
             let Some(alert) = alert_val.as_object() else {
@@ -1807,15 +1976,6 @@ impl WeatherService {
             if !alert_id.is_empty() {
                 let notification_id = format!("qweather:{alert_id}");
                 current_notification_ids.insert(notification_id.clone());
-                if let Some(ref fk) = family_key {
-                    if matches!(lifecycle, "resolved" | "upgraded") {
-                        self.notifications.settle_metadata_family(
-                            "qweather",
-                            fk,
-                            &notification_id,
-                        )?;
-                    }
-                }
                 let mut metadata = Map::new();
                 metadata.insert("severity".to_string(), Value::String(severity));
                 metadata.insert(
@@ -1832,26 +1992,54 @@ impl WeatherService {
                         Value::String(color.as_str().to_string()),
                     );
                 }
-                if let Some(fk) = family_key {
-                    metadata.insert("familyKey".to_string(), Value::String(fk));
+                if let Some(ref fk) = family_key {
+                    metadata.insert("familyKey".to_string(), Value::String(fk.clone()));
                 }
                 metadata.insert("alertId".to_string(), Value::String(alert_id));
-                self.notifications.publish(PublishNotification {
-                    id: &notification_id,
-                    source: "qweather",
-                    title: &title,
-                    message: &message,
+                publish_ops.push(AlertPublishOp {
+                    notification_id,
+                    settle_family: family_key.is_some()
+                        && matches!(lifecycle, "resolved" | "upgraded"),
+                    family_key,
+                    title,
+                    message,
                     level,
                     created_at,
-                    external_url: None,
-                    metadata: Some(metadata),
-                    unread: None,
-                })?;
+                    metadata,
+                });
             }
         }
 
-        self.notifications
-            .settle_stale_source_notifications("qweather", &current_notification_ids)?;
+        let notifications = self.notifications.clone();
+        tokio::task::spawn_blocking(move || {
+            for op in publish_ops {
+                if op.settle_family {
+                    if let Some(ref fk) = op.family_key {
+                        notifications.settle_metadata_family(
+                            "qweather",
+                            fk,
+                            &op.notification_id,
+                        )?;
+                    }
+                }
+                notifications.publish(PublishNotification {
+                    id: &op.notification_id,
+                    source: "qweather",
+                    title: &op.title,
+                    message: &op.message,
+                    level: op.level,
+                    created_at: op.created_at,
+                    external_url: None,
+                    metadata: Some(op.metadata),
+                    unread: None,
+                })?;
+            }
+            notifications.settle_stale_source_notifications("qweather", &current_notification_ids)
+        })
+        .await
+        .map_err(|err| {
+            LocalApiError::Internal(format!("Weather alert db task panicked: {err}"))
+        })??;
 
         let availability = if normalized.is_empty() {
             "empty"
@@ -2582,5 +2770,83 @@ mod tests {
         assert_eq!(stats["success"], 15);
         assert_eq!(stats["errors"], 2);
         assert_eq!(stats["asOf"], "2026-12-10T10:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn qweather_rejects_malformed_api_host_before_attaching_credentials() {
+        let transport = Arc::new(MockWeatherTransport::new(|url, _auth, _tok| {
+            sample_qweather_responses(url)
+        }));
+        let (_dir, service, _clock, config, _) =
+            setup_weather_service(transport.clone(), ServiceSettings::default());
+
+        for bad_host in [
+            "https://evil.example",
+            "HTTPS://evil.example",
+            "devapi.qweather.com/evil",
+            "user@evil.example",
+            "evil.example?token=1",
+            "evil.example#frag",
+            "evil example.com",
+            ".evil.com",
+            "evil.com.",
+            "evil..com",
+            "-bad.example.com",
+            "bad-.example.com",
+            "devapi.qweather.com:8443",
+        ] {
+            config.set_service_settings(ServiceSettings {
+                qweather_api_key: "secret-key".to_string(),
+                qweather_api_host: bad_host.to_string(),
+                ..Default::default()
+            });
+            let err = service
+                .qweather_request("/geo/v2/city/lookup", &[("location", "101280101")])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, LocalApiError::Validation(_)),
+                "expected Validation error for {bad_host:?}"
+            );
+        }
+
+        // Transport must NEVER have been invoked with credentials for rejected hosts.
+        assert!(transport.take_calls().is_empty());
+        assert_eq!(service.qweather_usage().unwrap()["used"], 0);
+
+        // Valid bare hostnames succeed.
+        assert_eq!(
+            validate_qweather_api_host("  api.qweather.com  ").unwrap(),
+            "api.qweather.com"
+        );
+        assert_eq!(
+            validate_qweather_api_host("   ").unwrap(),
+            QWEATHER_DEFAULT_API_HOST
+        );
+    }
+
+    #[tokio::test]
+    async fn weather_cache_is_bounded_to_64_entries_with_lru_eviction() {
+        let transport = Arc::new(MockWeatherTransport::new(|url, _auth, _tok| {
+            sample_qweather_responses(url)
+        }));
+        let settings = ServiceSettings {
+            qweather_api_key: "key".to_string(),
+            ..Default::default()
+        };
+        let (_dir, service, _clock, _config, _) = setup_weather_service(transport, settings);
+
+        for i in 0..(QWEATHER_CACHE_MAX_ENTRIES + 10) {
+            let loc = format!("10128{:04}", i);
+            service
+                .weather_status(Some(&loc), true, None, Some("manual"), None, None)
+                .await
+                .unwrap();
+        }
+
+        let guard = service.cache.lock().unwrap();
+        assert_eq!(guard.len(), QWEATHER_CACHE_MAX_ENTRIES);
+        assert!(!guard.contains_key("101280000"));
+        assert!(guard.contains_key(&format!("10128{:04}", QWEATHER_CACHE_MAX_ENTRIES + 9)));
     }
 }

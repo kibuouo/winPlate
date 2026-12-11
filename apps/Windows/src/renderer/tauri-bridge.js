@@ -12,6 +12,7 @@
       command: "window_show_main",
       args: (section = "Dashboard") => ({ section })
     }),
+    notifyWindowReady: Object.freeze({ command: "app_window_ready" }),
     getSettings: Object.freeze({ command: "settings_get" }),
     saveSettings: Object.freeze({
       command: "settings_save",
@@ -64,6 +65,7 @@
       args: (settings) => ({ settings })
     }),
     getMailOutline: Object.freeze({ command: "mail_get_outline" }),
+    getMailUnreadCount: Object.freeze({ command: "mail_get_unread_count" }),
     refreshMailOutline: Object.freeze({ command: "mail_refresh" }),
     connectMail: Object.freeze({ command: "mail_connect" }),
     getMailMessage: Object.freeze({
@@ -176,7 +178,29 @@
     onTooltipUpdate: "tooltip:update"
   });
 
-  function createEventSubscriber(listen, eventName) {
+  function normalizeInvokeError(error) {
+    if (error instanceof Error) return error;
+    if (typeof error === "string") return new Error(error);
+    if (error && typeof error === "object" && typeof error.message === "string") {
+      return new Error(error.message);
+    }
+    return new Error(String(error));
+  }
+
+  function invokeWithNormalizedError(invoke, command, argsSpec, inputArgs) {
+    try {
+      const pending = typeof argsSpec === "function"
+        ? invoke(command, argsSpec(...inputArgs))
+        : invoke(command);
+      return Promise.resolve(pending).catch((error) => {
+        throw normalizeInvokeError(error);
+      });
+    } catch (error) {
+      return Promise.reject(normalizeInvokeError(error));
+    }
+  }
+
+  function createEventSubscriber(listen, eventName, pendingListeners = null) {
     return (callback) => {
       if (typeof callback !== "function") {
         throw new TypeError(`Expected callback function for event "${eventName}"`);
@@ -189,11 +213,23 @@
       const pending = Promise.resolve(
         listen(eventName, (event) => {
           if (!active) return;
-          callback(event?.payload);
+          try {
+            Promise.resolve(callback(event?.payload)).catch((error) => {
+              console.warn(`Tauri event "${eventName}" listener failed:`, error);
+            });
+          } catch (error) {
+            console.warn(`Tauri event "${eventName}" listener failed:`, error);
+          }
         })
       ).then((fn) => {
         if (!active) {
-          if (typeof fn === "function") fn();
+          if (typeof fn === "function") {
+            try {
+              Promise.resolve(fn()).catch(() => {});
+            } catch {
+              // Ignore unlisten errors when subscription was already cancelled.
+            }
+          }
           return null;
         }
         unlistenFn = typeof fn === "function" ? fn : null;
@@ -201,7 +237,10 @@
       }).catch((error) => {
         console.warn(`Failed to subscribe to Tauri event "${eventName}":`, error);
         return null;
+      }).finally(() => {
+        pendingListeners?.delete(pending);
       });
+      pendingListeners?.add(pending);
 
       return () => {
         if (!active) return Promise.resolve();
@@ -209,7 +248,11 @@
         if (typeof unlistenFn === "function") {
           const fn = unlistenFn;
           unlistenFn = null;
-          return Promise.resolve(fn());
+          try {
+            return Promise.resolve(fn());
+          } catch (error) {
+            return Promise.reject(normalizeInvokeError(error));
+          }
         }
         return pending.then((fn) => {
           if (typeof fn === "function") return fn();
@@ -225,6 +268,7 @@
       throw new Error("Tauri core.invoke API is required to create the WinPlate bridge.");
     }
     const listen = tauriApi?.event?.listen;
+    const pendingListeners = new Set();
 
     const bridge = {
       platform: "win32"
@@ -232,12 +276,20 @@
 
     for (const [methodName, spec] of Object.entries(COMMAND_MAP)) {
       bridge[methodName] = typeof spec.args === "function"
-        ? (...inputArgs) => invoke(spec.command, spec.args(...inputArgs))
-        : () => invoke(spec.command);
+        ? (...inputArgs) => invokeWithNormalizedError(invoke, spec.command, spec.args, inputArgs)
+        : () => invokeWithNormalizedError(invoke, spec.command);
     }
 
+    bridge.notifyWindowReady = () => {
+      if (pendingListeners.size === 0) {
+        return invokeWithNormalizedError(invoke, COMMAND_MAP.notifyWindowReady.command);
+      }
+      return Promise.allSettled(Array.from(pendingListeners))
+        .then(() => invokeWithNormalizedError(invoke, COMMAND_MAP.notifyWindowReady.command));
+    };
+
     for (const [methodName, eventName] of Object.entries(EVENT_MAP)) {
-      bridge[methodName] = createEventSubscriber(listen, eventName);
+      bridge[methodName] = createEventSubscriber(listen, eventName, pendingListeners);
     }
 
     Object.defineProperty(bridge, "runtime", {

@@ -21,13 +21,15 @@ use winplate_settings::service_settings::{
     DEFAULT_QQ_MAIL_IMAP_HOST, DEFAULT_QQ_MAIL_IMAP_PORT, DEFAULT_QQ_MAIL_SMTP_HOST,
     DEFAULT_QQ_MAIL_SMTP_PORT,
 };
-use winplate_settings::ServiceSettingsPatch;
+use winplate_settings::{ServiceSettingsPatch, ServiceSettingsSecretClear};
 
 use crate::state::{
     local_api_err, AppState, MAIL_CACHE_TTL, NOTIFICATION_CACHE_TTL, STATUS_CACHE_TTL,
     WEATHER_ALERT_CACHE_TTL, WEATHER_SEARCH_CACHE_TTL, WEATHER_USAGE_CACHE_TTL,
 };
-use crate::windows::{self as app_windows, FLOATING_WINDOW_LABEL, MAIN_WINDOW_LABEL};
+use crate::windows::{
+    self as app_windows, FLOATING_WINDOW_LABEL, MAIN_WINDOW_LABEL, TOOLTIP_WINDOW_LABEL,
+};
 
 static DATE_RE: OnceLock<Regex> = OnceLock::new();
 static MONTH_RE: OnceLock<Regex> = OnceLock::new();
@@ -68,6 +70,17 @@ pub fn authorize_usage_window(label: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err("Unauthorized usage sender".to_string())
+    }
+}
+
+pub fn authorize_any_app_window(label: &str) -> Result<(), String> {
+    if matches!(
+        label,
+        MAIN_WINDOW_LABEL | FLOATING_WINDOW_LABEL | TOOLTIP_WINDOW_LABEL
+    ) {
+        Ok(())
+    } else {
+        Err("Unauthorized window sender".to_string())
     }
 }
 
@@ -170,10 +183,28 @@ pub fn normalize_weather_coordinates(location: &Value) -> Result<(f64, f64), Str
 pub fn validate_weather_api_host(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        || trimmed.len() > 253
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
     {
+        return Err("API Host 格式无效".to_string());
+    }
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    let valid_labels = labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+        && labels
+            .last()
+            .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_alphabetic()));
+    if !valid_labels {
         return Err("API Host 格式无效".to_string());
     }
     Ok(trimmed.to_string())
@@ -271,6 +302,44 @@ fn extract_id_or_uid(val: &Value) -> String {
     }
 }
 
+pub fn deepseek_endpoint_changed(current_raw: &str, next_normalized: &str) -> bool {
+    let current_norm = normalize_deepseek_base_url(current_raw);
+    match (Url::parse(&current_norm), Url::parse(next_normalized)) {
+        (Ok(a), Ok(b)) => a != b,
+        _ => !current_norm.eq_ignore_ascii_case(next_normalized),
+    }
+}
+
+pub fn extract_mail_unread_summary(outline_val: &Value) -> Value {
+    let availability = outline_val
+        .get("availability")
+        .and_then(Value::as_str)
+        .unwrap_or("unavailable");
+    let explicit_unread = outline_val.get("unreadCount").and_then(Value::as_u64);
+    let item_unread = outline_val
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| {
+                    item.get("unread").and_then(Value::as_bool).unwrap_or(false)
+                        || item
+                            .get("labels")
+                            .and_then(Value::as_array)
+                            .is_some_and(|labels| {
+                                labels.iter().any(|l| l.as_str() == Some("UNREAD"))
+                            })
+                })
+                .count() as u64
+        })
+        .unwrap_or(0);
+    json!({
+        "unreadCount": explicit_unread.unwrap_or(item_unread),
+        "availability": availability,
+    })
+}
+
 fn weather_settings_response(state: &AppState) -> Value {
     let pub_settings = state.service_settings.public_settings();
     json!({
@@ -316,7 +385,7 @@ fn write_hkcu_environment_var(name: &str, value: &str) -> Result<(), String> {
         RegCreateKeyExW(
             HKEY_CURRENT_USER,
             w!("Environment"),
-            0,
+            None,
             None,
             REG_OPTION_NON_VOLATILE,
             KEY_SET_VALUE,
@@ -340,8 +409,15 @@ fn write_hkcu_environment_var(name: &str, value: &str) -> Result<(), String> {
         )
     };
     // SAFETY: Writing REG_SZ UTF-16 null-terminated value.
-    let set =
-        unsafe { RegSetValueExW(raw_key, PCWSTR(wide_name.as_ptr()), 0, REG_SZ, Some(bytes)) };
+    let set = unsafe {
+        RegSetValueExW(
+            raw_key,
+            PCWSTR(wide_name.as_ptr()),
+            None,
+            REG_SZ,
+            Some(bytes),
+        )
+    };
     if set.is_err() {
         return Err(format!(
             "Failed to write HKCU\\Environment\\{name}: {set:?}"
@@ -385,23 +461,23 @@ fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
             .map_err(|e| format!("Clipboard GlobalAlloc failed: {e}"))?;
         let ptr = GlobalLock(hmem);
         if ptr.is_null() {
-            let _ = GlobalFree(hmem);
+            let _ = GlobalFree(Some(hmem));
             return Err("Clipboard GlobalLock failed".to_string());
         }
         std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr.cast::<u16>(), utf16.len());
         let _ = GlobalUnlock(hmem);
 
         if OpenClipboard(None).is_err() {
-            let _ = GlobalFree(hmem);
+            let _ = GlobalFree(Some(hmem));
             return Err("Failed to open Windows clipboard".to_string());
         }
         let _guard = ClipboardGuard;
         if EmptyClipboard().is_err() {
-            let _ = GlobalFree(hmem);
+            let _ = GlobalFree(Some(hmem));
             return Err("Failed to empty Windows clipboard".to_string());
         }
-        if SetClipboardData(CF_UNICODETEXT_U32, HANDLE(hmem.0)).is_err() {
-            let _ = GlobalFree(hmem);
+        if SetClipboardData(CF_UNICODETEXT_U32, Some(HANDLE(hmem.0))).is_err() {
+            let _ = GlobalFree(Some(hmem));
             return Err("Failed to set clipboard data".to_string());
         }
     }
@@ -466,13 +542,28 @@ async fn load_normalized_notifications(
 // =====================================================================
 
 #[tauri::command]
-pub fn window_show_main(app: AppHandle, section: Option<Value>) {
+pub fn window_show_main(
+    app: AppHandle,
+    window: WebviewWindow,
+    section: Option<Value>,
+) -> Result<(), String> {
+    authorize_usage_window(window.label())?;
     app_windows::show_main_window(&app, section);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn settings_get(state: State<'_, AppState>) -> Value {
-    state.public_settings_payload()
+pub fn app_window_ready(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    let label = window.label();
+    authorize_any_app_window(label)?;
+    app_windows::handle_window_ready(&app, label);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn settings_get(window: WebviewWindow, state: State<'_, AppState>) -> Result<Value, String> {
+    authorize_usage_window(window.label())?;
+    Ok(state.public_settings_payload())
 }
 
 #[tauri::command]
@@ -539,9 +630,13 @@ pub async fn settings_save(
 }
 
 #[tauri::command]
-pub fn appearance_get_settings(state: State<'_, AppState>) -> Value {
+pub fn appearance_get_settings(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    authorize_any_app_window(window.label())?;
     let guard = state.app_settings.read().unwrap_or_else(|p| p.into_inner());
-    serde_json::to_value(guard.appearance_summary()).unwrap_or_else(|_| json!({}))
+    Ok(serde_json::to_value(guard.appearance_summary()).unwrap_or_else(|_| json!({})))
 }
 
 #[tauri::command]
@@ -600,18 +695,26 @@ pub fn github_open_profile(
     url: Value,
 ) -> Result<(), String> {
     authorize_main_window(window.label())?;
-    let Some(raw_url) = url.as_str() else {
-        return Ok(());
-    };
-    if let Some(valid_url) = validate_github_profile_url(raw_url) {
-        #[allow(deprecated)]
-        let _ = app.shell().open(valid_url.as_str(), None);
-    }
+    let raw_url = url
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "GitHub 链接无效".to_string())?;
+    let valid_url =
+        validate_github_profile_url(raw_url).ok_or_else(|| "GitHub 链接无效".to_string())?;
+    #[allow(deprecated)]
+    app.shell()
+        .open(valid_url.as_str(), None)
+        .map_err(|e| format!("无法打开 GitHub 链接：{e}"))?;
     Ok(())
 }
 
 #[tauri::command]
-pub async fn github_refresh(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn github_refresh(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    authorize_usage_window(window.label())?;
     let github = state
         .local_api
         .refresh_github()
@@ -638,9 +741,11 @@ pub async fn github_get_contributions(
 
 #[tauri::command]
 pub async fn status_get(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     options: Option<Value>,
 ) -> Result<Value, String> {
+    authorize_usage_window(window.label())?;
     let force = extract_force(&options);
     if force {
         state.caches.invalidate("Status");
@@ -660,7 +765,11 @@ pub async fn status_get(
 }
 
 #[tauri::command]
-pub fn health_sync_get_status(window: WebviewWindow, state: State<'_, AppState>) -> Value {
+pub fn health_sync_get_status(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    authorize_usage_window(window.label())?;
     let include_pairing_token = window.label() == MAIN_WINDOW_LABEL;
     let server_opt = state
         .health_sync
@@ -668,7 +777,7 @@ pub fn health_sync_get_status(window: WebviewWindow, state: State<'_, AppState>)
         .unwrap_or_else(|p| p.into_inner())
         .clone();
 
-    match server_opt {
+    Ok(match server_opt {
         Some(server) => {
             let mut status = server.get_status(include_pairing_token);
             if !include_pairing_token {
@@ -686,7 +795,7 @@ pub fn health_sync_get_status(window: WebviewWindow, state: State<'_, AppState>)
             "heartRateHistory": [],
             "connectionUrls": [],
         }),
-    }
+    })
 }
 
 #[tauri::command]
@@ -709,7 +818,11 @@ pub fn health_sync_publish_desktop_status(
 }
 
 #[tauri::command]
-pub async fn network_speed(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn network_speed(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    authorize_usage_window(window.label())?;
     let snapshot = state.network_speed.read_speed().await;
     Ok(serde_json::to_value(snapshot).unwrap_or_else(|_| json!({})))
 }
@@ -739,9 +852,11 @@ pub async fn weather_set_location(
 
 #[tauri::command]
 pub async fn weather_search_locations(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     query: Option<Value>,
 ) -> Result<Value, String> {
+    authorize_main_window(window.label())?;
     let trimmed = query
         .as_ref()
         .and_then(Value::as_str)
@@ -785,7 +900,12 @@ pub async fn weather_set_manual_location(
 }
 
 #[tauri::command]
-pub async fn weather_refresh(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn weather_refresh(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    authorize_usage_window(window.label())?;
     let api = state.local_api.clone();
     state
         .weather_ops
@@ -828,6 +948,17 @@ pub fn weather_save_settings(
     let credential_id = get_trimmed("credentialId");
     let private_key = get_trimmed("privateKey");
 
+    let current_host = state
+        .service_settings
+        .effective_settings()
+        .qweather_api_host;
+    let host_changed = !current_host.trim().eq_ignore_ascii_case(&api_host);
+    let clear = if host_changed {
+        ServiceSettingsSecretClear::qweather_secrets()
+    } else {
+        ServiceSettingsSecretClear::default()
+    };
+
     let patch = ServiceSettingsPatch {
         qweather_api_host: Some(api_host),
         qweather_project_id: Some(project_id),
@@ -838,14 +969,18 @@ pub fn weather_save_settings(
     };
     state
         .service_settings
-        .persist_patch(&patch)
+        .persist_patch_with_clear(&patch, clear)
         .map_err(|e| e.to_string())?;
     state.weather_ops.invalidate();
     Ok(weather_settings_response(&state))
 }
 
 #[tauri::command]
-pub async fn weather_get_usage(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn weather_get_usage(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    authorize_usage_window(window.label())?;
     let api = state.local_api.clone();
     state
         .caches
@@ -858,7 +993,11 @@ pub async fn weather_get_usage(state: State<'_, AppState>) -> Result<Value, Stri
 }
 
 #[tauri::command]
-pub async fn weather_get_alerts(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn weather_get_alerts(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    authorize_usage_window(window.label())?;
     get_cached_weather_alerts(&state).await
 }
 
@@ -876,7 +1015,11 @@ pub async fn weather_refresh_official_usage(
 }
 
 #[tauri::command]
-pub async fn weather_refresh_alerts(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn weather_refresh_alerts(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    authorize_usage_window(window.label())?;
     state.caches.invalidate("QWeather alerts");
     let alerts = get_cached_weather_alerts(&state).await?;
     state.caches.invalidate("Notifications");
@@ -885,7 +1028,11 @@ pub async fn weather_refresh_alerts(state: State<'_, AppState>) -> Result<Value,
 }
 
 #[tauri::command]
-pub async fn mail_get_settings(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn mail_get_settings(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    authorize_main_window(window.label())?;
     let api = state.local_api.clone();
     state
         .caches
@@ -987,6 +1134,23 @@ pub async fn mail_get_outline(
 }
 
 #[tauri::command]
+pub async fn mail_get_unread_count(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    authorize_usage_window(window.label())?;
+    let api = state.local_api.clone();
+    let outline_val = state
+        .caches
+        .get_or_fetch("Mail outline", MAIL_CACHE_TTL, move || async move {
+            let outline = api.get_mail_outline().await.map_err(local_api_err)?;
+            serde_json::to_value(outline).map_err(|e| e.to_string())
+        })
+        .await?;
+    Ok(extract_mail_unread_summary(&outline_val))
+}
+
+#[tauri::command]
 pub async fn mail_refresh(
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -1004,7 +1168,11 @@ pub async fn mail_refresh(
 }
 
 #[tauri::command]
-pub async fn mail_connect(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn mail_connect(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    authorize_main_window(window.label())?;
     let payload = state
         .local_api
         .connect_mail()
@@ -1096,24 +1264,33 @@ pub async fn mail_mark_unread(
 }
 
 #[tauri::command]
-pub fn mail_open(app: AppHandle) -> Value {
+pub fn mail_open(app: AppHandle, window: WebviewWindow) -> Result<Value, String> {
+    authorize_main_window(window.label())?;
     #[allow(deprecated)]
-    let _ = app.shell().open("https://mail.qq.com/", None);
-    json!({ "opened": true })
+    app.shell()
+        .open("https://mail.qq.com/", None)
+        .map_err(|e| format!("无法打开 QQ 邮箱：{e}"))?;
+    Ok(json!({ "opened": true }))
 }
 
 #[tauri::command]
 pub async fn notifications_get(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     options: Option<Value>,
 ) -> Result<Value, String> {
+    authorize_usage_window(window.label())?;
     let force = extract_force(&options);
     let skip_source_sync = extract_skip_source_sync(&options);
     load_normalized_notifications(&state, force, skip_source_sync).await
 }
 
 #[tauri::command]
-pub async fn notification_get_digest(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn notification_get_digest(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    authorize_usage_window(window.label())?;
     let digest = state
         .local_api
         .digest_snapshot()
@@ -1144,9 +1321,11 @@ pub async fn notifications_get_detail(
 #[tauri::command]
 pub async fn notifications_navigate(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
     action: Value,
 ) -> Result<Value, String> {
+    authorize_main_window(window.label())?;
     let resolved = state
         .local_api
         .resolve_navigation(&action)
@@ -1160,7 +1339,8 @@ pub async fn notifications_navigate(
 }
 
 #[tauri::command]
-pub fn notifications_copy(text: Value) -> Result<Value, String> {
+pub fn notifications_copy(window: WebviewWindow, text: Value) -> Result<Value, String> {
+    authorize_main_window(window.label())?;
     let content = text.as_str().unwrap_or("");
     if content.is_empty() {
         return Err("Notification copy text is empty".to_string());
@@ -1281,9 +1461,11 @@ pub async fn notifications_push_test(
 
 #[tauri::command]
 pub async fn codex_usage(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     options: Option<Value>,
 ) -> Result<Value, String> {
+    authorize_usage_window(window.label())?;
     let force = extract_force(&options);
     let usage = state.codex.read_usage(force).await;
     Ok(serde_json::to_value(usage).unwrap_or_else(|_| json!({})))
@@ -1291,9 +1473,11 @@ pub async fn codex_usage(
 
 #[tauri::command]
 pub async fn codex_token_usage(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     options: Option<Value>,
 ) -> Result<Value, String> {
+    authorize_usage_window(window.label())?;
     let force = extract_force(&options);
     let usage = state.codex.read_token_usage(force).await;
     Ok(serde_json::to_value(usage).unwrap_or_else(|_| json!({})))
@@ -1301,9 +1485,11 @@ pub async fn codex_token_usage(
 
 #[tauri::command]
 pub async fn antigravity_usage(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     options: Option<Value>,
 ) -> Result<Value, String> {
+    authorize_usage_window(window.label())?;
     let force = extract_force(&options);
     let usage = state.antigravity.read_usage(force).await;
     Ok(serde_json::to_value(usage).unwrap_or_else(|_| json!({})))
@@ -1311,9 +1497,11 @@ pub async fn antigravity_usage(
 
 #[tauri::command]
 pub async fn antigravity_token_usage(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     options: Option<Value>,
 ) -> Result<Value, String> {
+    authorize_usage_window(window.label())?;
     let force = extract_force(&options);
     let usage = state.antigravity.read_token_usage(force).await;
     Ok(serde_json::to_value(usage).unwrap_or_else(|_| json!({})))
@@ -1348,6 +1536,16 @@ pub async fn deepseek_save_settings(
         .unwrap_or("");
     let base_url = validate_deepseek_base_url(requested_base_url)?;
 
+    let current_base = state
+        .service_settings
+        .effective_settings()
+        .deepseek_base_url;
+    let clear = if deepseek_endpoint_changed(&current_base, &base_url) {
+        ServiceSettingsSecretClear::deepseek_api_key()
+    } else {
+        ServiceSettingsSecretClear::default()
+    };
+
     let patch = ServiceSettingsPatch {
         deepseek_base_url: Some(base_url),
         deepseek_api_key: (!api_key.is_empty()).then_some(api_key),
@@ -1355,7 +1553,7 @@ pub async fn deepseek_save_settings(
     };
     state
         .service_settings
-        .persist_patch(&patch)
+        .persist_patch_with_clear(&patch, clear)
         .map_err(|e| e.to_string())?;
     state.deepseek.clear_cache().await;
     Ok(deepseek_settings_response(&state))
@@ -1445,9 +1643,10 @@ pub fn tooltip_show(app: AppHandle, window: WebviewWindow, payload: Value) -> Re
 pub fn tooltip_hide(
     app: AppHandle,
     window: WebviewWindow,
-    _payload: Option<Value>,
+    payload: Option<Value>,
 ) -> Result<(), String> {
     authorize_floating_window(window.label())?;
+    let _ = payload;
     app_windows::hide_tooltip_window(&app);
     Ok(())
 }
@@ -1471,6 +1670,11 @@ mod tests {
         assert!(authorize_usage_window("floating").is_ok());
         assert!(authorize_usage_window("tooltip").is_err());
         assert!(authorize_usage_window("external").is_err());
+
+        assert!(authorize_any_app_window("main").is_ok());
+        assert!(authorize_any_app_window("floating").is_ok());
+        assert!(authorize_any_app_window("tooltip").is_ok());
+        assert!(authorize_any_app_window("external").is_err());
     }
 
     #[test]
@@ -1549,8 +1753,27 @@ mod tests {
             validate_weather_api_host(" devapi.qweather.com ").unwrap(),
             "devapi.qweather.com"
         );
-        assert!(validate_weather_api_host("https://devapi.qweather.com").is_err());
-        assert!(validate_weather_api_host("   ").is_err());
+        for bad_host in [
+            "https://devapi.qweather.com",
+            "devapi.qweather.com/v7",
+            "user@devapi.qweather.com",
+            "devapi.qweather.com?x=1",
+            "devapi.qweather.com#frag",
+            "devapi qweather.com",
+            "devapi.qweather.com:443",
+            ".devapi.qweather.com",
+            "devapi.qweather.com.",
+            "devapi..qweather.com",
+            "-bad.qweather.com",
+            "localhost",
+            "127.0.0.1",
+            "   ",
+        ] {
+            assert!(
+                validate_weather_api_host(bad_host).is_err(),
+                "expected invalid host: {bad_host}"
+            );
+        }
     }
 
     #[test]
@@ -1585,5 +1808,42 @@ mod tests {
         assert!(validate_notification_ids(&json!(["n1", " n1 "])).is_err());
         assert!(validate_notification_ids(&json!(["   "])).is_err());
         assert!(validate_notification_ids(&json!("not-array")).is_err());
+    }
+
+    #[test]
+    fn host_change_detection_and_mail_unread_summary_work() {
+        assert!(!deepseek_endpoint_changed(
+            "https://api.deepseek.com",
+            "https://API.DeepSeek.com"
+        ));
+        assert!(deepseek_endpoint_changed(
+            "https://api.deepseek.com",
+            "https://evil.example.com"
+        ));
+        assert!(deepseek_endpoint_changed(
+            "https://api.deepseek.com",
+            "https://api.deepseek.com/proxy"
+        ));
+
+        assert_eq!(
+            extract_mail_unread_summary(&json!({
+                "availability": "live",
+                "unreadCount": 5,
+                "items": [{ "unread": true }]
+            })),
+            json!({ "unreadCount": 5, "availability": "live" })
+        );
+        assert_eq!(
+            extract_mail_unread_summary(&json!({
+                "availability": "live",
+                "unreadCount": null,
+                "items": [
+                    { "unread": true, "labels": [] },
+                    { "unread": false, "labels": ["UNREAD"] },
+                    { "unread": false, "labels": ["INBOX"] }
+                ]
+            })),
+            json!({ "unreadCount": 2, "availability": "live" })
+        );
     }
 }

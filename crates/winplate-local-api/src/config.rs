@@ -137,7 +137,7 @@ fn read_hkcu_env_var(name: &str) -> Option<String> {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
             w!("Environment"),
-            0,
+            None,
             KEY_READ,
             &mut raw_hkey,
         )

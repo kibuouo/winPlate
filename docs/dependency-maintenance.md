@@ -4,30 +4,36 @@ WinPlate uses automated dependency update pull requests, but does not enable
 blind auto-merge for application or packaging dependencies. Every update must
 pass the repository checks and be reviewed for platform packaging impact.
 
-For the current security status and the scoped Electron proxy override, see
+For the historical 2026-10-16 Electron dependency verification, see
 [the October dependency verification](verification/2026-10-16-dependency-security.md).
-That record supersedes the historical exception described below.
+That record supersedes the earlier September exception described below.
 
 ## Automation
 
-- `.github/dependabot.yml` checks npm workspaces and the local API's pip build
-  and runtime requirements every Monday.
-- Dependabot groups normal production updates separately from the Electron
-  packaging toolchain and backend build tooling, so a packaging change is
-  visible instead of being hidden in a large mixed update.
-- The Windows and macOS CI jobs run `npm run audit:runtime` after installation.
-  This is the release-relevant audit: it must remain at zero vulnerabilities.
-- The same CI jobs run the full JavaScript, workspace, backend, and native
-  macOS checks after dependency installation.
+- `.github/dependabot.yml` checks npm workspaces, the Cargo workspace, and the
+  macOS local API's pip runtime requirements every Monday.
+- Dependabot groups production npm updates (`runtime-dependencies`), npm
+  development test tooling (`development-toolchain` for `jsdom`), Cargo
+  version updates (`rust-dependencies`), and Python runtime requirements
+  (`backend-runtime`) so related updates arrive in clean PRs instead of noisy
+  per-package PRs.
+- The Windows and macOS CI jobs run `npm run audit:runtime` and
+  `npm run audit:all` after installation. Both must remain at zero
+  vulnerabilities.
+- The CI jobs also run the Rust (`npm run check:rust` and
+  `cargo tauri build --no-bundle` on Windows), JavaScript, workspace, backend,
+  and native macOS checks after dependency installation.
 
 ## Review policy
 
-1. Review the generated lockfile together with the manifest change.
-2. Run the Windows packaging path for Electron, Python, and the local API when
-   a build dependency changes.
-3. Run the macOS packaging workflow after native or embedded-runtime changes.
+1. Review the generated lockfile (`package-lock.json` or `Cargo.lock`) together
+   with the manifest change.
+2. Run `npm run windows:test` (or `npm run windows:app`) on Windows when Rust
+   crates or Windows frontend dependencies change.
+3. Run the macOS packaging workflow after native or embedded-runtime
+   (`backend/local-api/requirements.txt`) changes.
 4. Treat production dependency advisories as blocking until fixed or replaced.
-5. Treat development-only packaging advisories as a tracked exception only
+5. Treat development-only test-toolchain advisories as a tracked exception only
    when the affected package is not shipped and the runtime audit remains
    clean; re-evaluate the exception on every Dependabot update.
 

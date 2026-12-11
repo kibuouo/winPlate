@@ -15,6 +15,7 @@ const {
 const EXPECTED_BRIDGE_KEYS = [
   "platform",
   "showMainWindow",
+  "notifyWindowReady",
   "getSettings",
   "saveSettings",
   "onSettingsUpdated",
@@ -41,6 +42,7 @@ const EXPECTED_BRIDGE_KEYS = [
   "getMailSettings",
   "saveMailSettings",
   "getMailOutline",
+  "getMailUnreadCount",
   "refreshMailOutline",
   "connectMail",
   "getMailMessage",
@@ -119,13 +121,13 @@ function createMockTauri() {
   };
 }
 
-test("createTauriBridge exposes all 68 window.winplate members and freezes the bridge", () => {
+test("createTauriBridge exposes all 70 window.winplate members and freezes the bridge", () => {
   const mock = createMockTauri();
   const bridge = createTauriBridge(mock.api);
 
-  assert.equal(Object.keys(bridge).length, 68);
+  assert.equal(Object.keys(bridge).length, 70);
   assert.deepEqual(new Set(Object.keys(bridge)), new Set(EXPECTED_BRIDGE_KEYS));
-  assert.equal(Object.keys(COMMAND_MAP).length, 59);
+  assert.equal(Object.keys(COMMAND_MAP).length, 61);
   assert.equal(Object.keys(EVENT_MAP).length, 8);
   assert.equal(bridge.platform, "win32");
   assert.equal(bridge.runtime, "tauri");
@@ -135,10 +137,11 @@ test("createTauriBridge exposes all 68 window.winplate members and freezes the b
   assert.throws(() => createTauriBridge({}), /core\.invoke/);
 });
 
-test("createTauriBridge maps all 59 commands and defaults cleanly", async () => {
+test("createTauriBridge maps all 61 commands and defaults cleanly", async () => {
   const cases = [
     ["showMainWindow", [], "window_show_main", { section: "Dashboard" }],
     ["showMainWindow", ["Settings"], "window_show_main", { section: "Settings" }],
+    ["notifyWindowReady", [], "app_window_ready", undefined],
     ["getSettings", [], "settings_get", undefined],
     ["saveSettings", [{ appearance: { theme: "dark" } }], "settings_save", { settings: { appearance: { theme: "dark" } } }],
     ["openGithubProfile", ["https://github.com/kibuouo"], "github_open_profile", { url: "https://github.com/kibuouo" }],
@@ -162,6 +165,7 @@ test("createTauriBridge maps all 59 commands and defaults cleanly", async () => 
     ["getMailSettings", [], "mail_get_settings", undefined],
     ["saveMailSettings", [{ address: "user@qq.com" }], "mail_save_settings", { settings: { address: "user@qq.com" } }],
     ["getMailOutline", [], "mail_get_outline", undefined],
+    ["getMailUnreadCount", [], "mail_get_unread_count", undefined],
     ["refreshMailOutline", [], "mail_refresh", undefined],
     ["connectMail", [], "mail_connect", undefined],
     ["getMailMessage", ["42"], "mail_get_message", { uid: "42" }],
@@ -300,7 +304,7 @@ test("installTauriBridge auto-installs in browser contexts without overwriting E
   tauriContext.globalThis = tauriContext.window;
   vm.runInNewContext(source, tauriContext);
   assert.equal(tauriContext.window.winplate.platform, "win32");
-  assert.equal(Object.keys(tauriContext.window.winplate).length, 68);
+  assert.equal(Object.keys(tauriContext.window.winplate).length, 70);
 
   const existingPreload = Object.freeze({ platform: "win32", custom: true });
   const electronContext = {
@@ -316,4 +320,117 @@ test("installTauriBridge auto-installs in browser contexts without overwriting E
   plainBrowserContext.globalThis = plainBrowserContext.window;
   assert.equal(installTauriBridge(plainBrowserContext.window), null);
   assert.equal(plainBrowserContext.window.winplate, undefined);
+});
+
+test("createTauriBridge normalizes string and non-Error invoke rejections to Error instances", async () => {
+  const modes = [
+    { rejection: "Unauthorized settings sender", expected: "Unauthorized settings sender" },
+    { rejection: { message: "bad input" }, expected: "bad input" },
+    { rejection: 403, expected: "403" },
+    { rejection: new Error("already-error"), expected: "already-error", exactSame: true }
+  ];
+
+  for (const mode of modes) {
+    const bridge = createTauriBridge({
+      core: {
+        invoke: async () => {
+          throw mode.rejection;
+        }
+      },
+      event: { listen: async () => () => {} }
+    });
+
+    await assert.rejects(bridge.getSettings(), (error) => {
+      assert.equal(error instanceof Error, true);
+      assert.equal(error.message, mode.expected);
+      if (mode.exactSame) assert.equal(error, mode.rejection);
+      return true;
+    });
+
+    await assert.rejects(bridge.saveSettings({}), (error) => {
+      assert.equal(error instanceof Error, true);
+      assert.equal(error.message, mode.expected);
+      return true;
+    });
+  }
+
+  const syncThrowBridge = createTauriBridge({
+    core: {
+      invoke: () => {
+        throw "sync string failure";
+      }
+    },
+    event: { listen: async () => () => {} }
+  });
+  await assert.rejects(syncThrowBridge.getAppearanceSettings(), (error) => {
+    assert.equal(error instanceof Error, true);
+    assert.equal(error.message, "sync string failure");
+    return true;
+  });
+});
+
+test("createTauriBridge catches sync and async listener errors without unhandled rejections", async () => {
+  const mock = createMockTauri();
+  const bridge = createTauriBridge(mock.api);
+  const warnings = [];
+  const unhandled = [];
+  const originalWarn = console.warn;
+  const onUnhandled = (reason) => unhandled.push(reason);
+
+  console.warn = (...args) => warnings.push(args);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    bridge.onStatusRefresh(async () => {
+      throw new Error("async listener failure");
+    });
+    bridge.onNavigate(() => {
+      throw new Error("sync listener failure");
+    });
+    await Promise.resolve();
+
+    mock.listeners.get("status:refresh")({ payload: { ok: true } });
+    mock.listeners.get("main:navigate")({ payload: { section: "Mail" } });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(unhandled.length, 0);
+    assert.equal(warnings.length, 2);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    console.warn = originalWarn;
+  }
+});
+
+test("notifyWindowReady waits for pending listener registrations before invoking app_window_ready", async () => {
+  const events = [];
+  let resolveListen;
+  const bridge = createTauriBridge({
+    core: {
+      invoke: async (cmd) => {
+        events.push(`invoke:${cmd}`);
+        return null;
+      }
+    },
+    event: {
+      listen: (eventName) => new Promise((resolve) => {
+        events.push(`listen-start:${eventName}`);
+        resolveListen = () => {
+          events.push(`listen-done:${eventName}`);
+          resolve(() => {});
+        };
+      })
+    }
+  });
+
+  bridge.onTooltipUpdate(() => {});
+  const readyPromise = bridge.notifyWindowReady();
+  await Promise.resolve();
+  assert.deepEqual(events, ["listen-start:tooltip:update"]);
+
+  resolveListen();
+  await readyPromise;
+  assert.deepEqual(events, [
+    "listen-start:tooltip:update",
+    "listen-done:tooltip:update",
+    "invoke:app_window_ready"
+  ]);
 });

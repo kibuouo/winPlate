@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension as _};
 use serde_json::{json, Value};
 
 use crate::error::LocalApiError;
@@ -47,6 +47,7 @@ impl Database {
             | OpenFlags::SQLITE_OPEN_URI;
         let conn = Connection::open_with_flags(&self.path, flags)?;
         conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         Ok(conn)
     }
 
@@ -150,6 +151,7 @@ impl Database {
                 params![month],
                 |row| row.get(0),
             )
+            .optional()?
             .unwrap_or(0);
         let day_count: i64 = conn
             .query_row(
@@ -157,6 +159,7 @@ impl Database {
                 params![day],
                 |row| row.get(0),
             )
+            .optional()?
             .unwrap_or(0);
         Ok((month_count, day_count))
     }
@@ -245,7 +248,7 @@ impl Database {
                 params![uid],
                 |row| row.get(0),
             )
-            .ok();
+            .optional()?;
         if let Some(labels_raw) = existing {
             let mut labels: Vec<String> = serde_json::from_str(&labels_raw).unwrap_or_default();
             labels.retain(|label| label != "UNREAD");
@@ -472,7 +475,7 @@ fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, LocalApiErr
             params![table_name],
             |row| row.get(0),
         )
-        .ok();
+        .optional()?;
     Ok(exists.is_some())
 }
 
@@ -661,5 +664,40 @@ mod tests {
             .unwrap();
         assert!(!tables.contains("schema_meta"));
         assert!(!tables.contains("migration_probe"));
+    }
+
+    #[test]
+    fn database_connect_enables_wal_and_normal_synchronous() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::new(dir.path().join("wal.db"));
+        db.initialize("").unwrap();
+        let conn = db.connect().unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        let sync_level: i64 = conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        assert_eq!(sync_level, 1); // 1 == NORMAL
+    }
+
+    #[test]
+    fn usage_count_queries_propagate_sqlite_errors_instead_of_swallowing() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::new(dir.path().join("missing-table.db"));
+        // Missing table -> must return Err rather than silently returning (0, 0).
+        let err = db
+            .get_qweather_usage_counts("2026-12", "2026-12-11")
+            .unwrap_err();
+        assert!(matches!(err, LocalApiError::Internal(_)));
+
+        // After initialize, missing rows legitimately return (0, 0).
+        db.initialize("").unwrap();
+        assert_eq!(
+            db.get_qweather_usage_counts("2026-12", "2026-12-11")
+                .unwrap(),
+            (0, 0)
+        );
     }
 }

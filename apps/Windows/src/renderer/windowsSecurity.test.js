@@ -23,6 +23,7 @@ function sourceSection(source, startMarker, endMarker) {
 const EXPECTED_WINPLATE_MEMBERS = [
   "platform",
   "showMainWindow",
+  "notifyWindowReady",
   "getSettings",
   "saveSettings",
   "onSettingsUpdated",
@@ -49,6 +50,7 @@ const EXPECTED_WINPLATE_MEMBERS = [
   "getMailSettings",
   "saveMailSettings",
   "getMailOutline",
+  "getMailUnreadCount",
   "refreshMailOutline",
   "connectMail",
   "getMailMessage",
@@ -119,9 +121,18 @@ test("tauri-bridge and Tauri capabilities expose a Windows-only, narrow bridge",
   assert.equal(windows.invoke, undefined);
 
   assert.deepEqual(defaultCap?.windows, ["main", "floating"]);
-  assert.deepEqual(defaultCap?.permissions, ["core:default", "core:window:allow-start-dragging"]);
+  assert.deepEqual(defaultCap?.permissions, [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-start-dragging"
+  ]);
+  assert.equal(defaultCap?.permissions?.includes("core:default"), false);
   assert.deepEqual(tooltipCap?.windows, ["tooltip"]);
-  assert.deepEqual(tooltipCap?.permissions, ["core:default"]);
+  assert.deepEqual(tooltipCap?.permissions, [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]);
+  assert.equal(tooltipCap?.permissions?.includes("core:default"), false);
 });
 
 test("renderer and Tauri desktop shell contain no macOS Electron implementation", () => {
@@ -143,7 +154,8 @@ test("renderer and Tauri desktop shell contain no macOS Electron implementation"
 test("renderer always renders the Windows titlebar and Windows platform class", () => {
   const source = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
   assert.match(source, /document\.body\.className = "main-body platform-win32"/);
-  assert.match(source, /<header class="app-titlebar"(?:\s+data-tauri-drag-region)?>/);
+  assert.match(source, /<header class="app-titlebar">/);
+  assert.doesNotMatch(source, /data-tauri-drag-region/);
   assert.doesNotMatch(source, /applicationSettings|macApplicationSettingsSection|getAppSettings|saveAppSettings/);
   assert.doesNotMatch(source, /bindApplicationSettingsControls/);
 });
@@ -439,7 +451,7 @@ test("floating health module shows whole BPM values and opens the Health section
 
   assert.match(renderSource, /<strong class="metric">\$\{healthMetric\(statusData\.heart\.heartRate\)\}<\/strong>/);
   assert.match(updateSource, /<strong class="metric">\$\{healthMetric\(statusData\.heart\.heartRate\)\}<\/strong>/);
-  assert.match(renderSource, /heartModule\.addEventListener\("click", \(\) => window\.winplate\.showMainWindow\("Heart"\)\)/);
+  assert.match(renderSource, /heartModule\.addEventListener\("click", \(\) => Promise\.resolve\(window\.winplate\?\.showMainWindow\?\.\("Heart"\)\)\.catch/);
   assert.match(renderSource, /heartModule\.addEventListener\("keydown", \(event\) =>/);
   assert.match(renderSource, /heartModule\.setAttribute\("aria-label", "Open Health section"\)/);
   assert.match(renderSource, /bindSystemTooltip\(heartModule, heartCapsulePreviewPayload\)/);
@@ -817,6 +829,7 @@ test("renderer CSP allows only the intended external image capability", () => {
 
 test("renderer loads tauri-bridge.js before bootstrap.mjs and permits Tauri IPC in CSP", () => {
   const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const appSource = readSource("app.js");
   const bridgeIndex = html.indexOf('<script src="./tauri-bridge.js"></script>');
   const bootstrapIndex = html.indexOf('<script type="module" src="./bootstrap.mjs"></script>');
   assert.ok(bridgeIndex >= 0 && bootstrapIndex > bridgeIndex, "tauri-bridge.js must load before bootstrap.mjs");
@@ -824,23 +837,29 @@ test("renderer loads tauri-bridge.js before bootstrap.mjs and permits Tauri IPC 
   const cspMatch = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/i);
   assert.ok(cspMatch, "CSP meta tag must exist");
   const csp = cspMatch[1];
-  const connectSrc = csp.split(";").map((part) => part.trim()).find((part) => part.startsWith("connect-src "));
+  const directives = csp.split(";").map((part) => part.trim()).filter(Boolean);
+  const connectSrc = directives.find((part) => part.startsWith("connect-src "));
   assert.ok(connectSrc, "CSP must declare connect-src");
-  for (const allowed of ["'self'", "ipc:", "http://ipc.localhost", "https://ipc.localhost", "tauri:", "http://127.0.0.1:8765"]) {
+  for (const allowed of ["'self'", "ipc:", "http://ipc.localhost", "https://ipc.localhost", "tauri:"]) {
     assert.ok(connectSrc.includes(allowed), `connect-src must allow ${allowed}`);
   }
-  const scriptSrc = csp.split(";").map((part) => part.trim()).find((part) => part.startsWith("script-src "));
+  assert.equal(connectSrc.includes("127.0.0.1:8765"), false, "connect-src must not permit direct 127.0.0.1:8765 access");
+  for (const hardening of ["object-src 'none'", "base-uri 'none'", "form-action 'none'"]) {
+    assert.ok(directives.includes(hardening), `CSP must include ${hardening}`);
+  }
+  const scriptSrc = directives.find((part) => part.startsWith("script-src "));
   assert.equal(scriptSrc, "script-src 'self'");
   assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval/);
+  assert.doesNotMatch(appSource, /refreshLocalJson|http:\/\/127\.0\.0\.1:8765/);
 });
 
-test("tauri-bridge exposes exact 68 window.winplate members and registers all 59 commands in src-tauri", () => {
+test("tauri-bridge exposes exact 70 window.winplate members and registers all 61 commands in src-tauri", () => {
   const { COMMAND_MAP } = require("./tauri-bridge");
   const bridge = loadTauriBridgeFromScript();
   const libSource = readSource("..", "..", "src-tauri", "src", "lib.rs");
 
   assert.deepEqual(Object.keys(bridge).sort(), [...EXPECTED_WINPLATE_MEMBERS].sort());
-  assert.equal(Object.keys(bridge).length, 68);
+  assert.equal(Object.keys(bridge).length, 70);
   assert.equal(bridge.platform, "win32");
   assert.equal(bridge.runtime, "tauri");
   assert.equal(bridge.ipcRenderer, undefined);
@@ -852,7 +871,7 @@ test("tauri-bridge exposes exact 68 window.winplate members and registers all 59
     Array.from(handlerBlock.matchAll(/commands::([a-z0-9_]+)/g), (match) => match[1])
   );
   const mappedCommands = Object.values(COMMAND_MAP).map((spec) => spec.command);
-  assert.equal(mappedCommands.length, 59);
+  assert.equal(mappedCommands.length, 61);
   for (const commandName of mappedCommands) {
     assert.equal(registered.has(commandName), true, `src-tauri must register ${commandName}`);
   }
@@ -943,21 +962,26 @@ test("renderer routes manual mail refresh through window.winplate and wires Taur
   assert.match(mailRefreshSection, /window\.winplate\?\.refreshMailOutline/);
   assert.match(mailRefreshSection, /await window\.winplate\.refreshMailOutline\(\)/);
 
-  assert.match(appSource, /<header class="app-titlebar" data-tauri-drag-region>/);
-  assert.match(appSource, /<div class="titlebar-drag-region" data-tauri-drag-region aria-hidden="true"><\/div>/);
+  assert.doesNotMatch(appSource, /data-tauri-drag-region/);
+  assert.match(appSource, /<header class="app-titlebar">/);
+  assert.match(appSource, /<div class="titlebar-drag-region" aria-hidden="true"><\/div>/);
+  assert.match(appSource, /<div class="titlebar-weather no-drag" id="titlebar-weather">/);
+  assert.match(appSource, /<div class="titlebar-clock no-drag">/);
   assert.match(appSource, /<div class="window-controls no-drag">/);
   assert.match(styles, /\.titlebar-drag-region\s*\{[^}]*height:\s*100%/);
-  assert.match(styles, /\[data-tauri-drag-region\]\s*\{[^}]*touch-action:\s*none/);
+  assert.match(styles, /\[data-drag-region\]\s*\{[^}]*touch-action:\s*none/);
 
   const dragSection = sourceSection(appSource, "const TAURI_DRAG_EXCLUDED_SELECTOR", "function bindFloatingPinControls");
   const dom = new JSDOM(`<!doctype html><body>
-    <header class="app-titlebar" data-tauri-drag-region>
+    <header class="app-titlebar">
       <div class="titlebar-brand"><img src="icon.png" alt=""></div>
-      <div class="titlebar-drag-region" data-tauri-drag-region></div>
+      <div class="titlebar-drag-region"></div>
+      <div class="titlebar-weather no-drag"><span id="weather-temp">21</span></div>
+      <div class="titlebar-clock no-drag"><span id="clock-time">12:00</span></div>
       <div class="window-controls no-drag"><button id="win-close" type="button">x</button></div>
     </header>
-    <main class="floating-shell" id="floating-shell" data-tauri-drag-region>
-      <section class="status-capsule" data-tauri-drag-region>
+    <main class="floating-shell" id="floating-shell" data-drag-region>
+      <section class="status-capsule" data-drag-region>
         <div class="module no-drag" id="mod"><span id="mod-label">GitHub</span></div>
         <button id="pin-button" type="button">pin</button>
       </section>
@@ -982,6 +1006,9 @@ test("renderer routes manual mail refresh through window.winplate and wires Taur
     Element: dom.window.Element,
     WeakSet,
     Promise,
+    Math,
+    Number,
+    Boolean,
     floatingDocked: false,
     floatingPinned: false
   };
@@ -991,6 +1018,8 @@ test("renderer routes manual mail refresh through window.winplate and wires Taur
 
   const titlebar = dom.window.document.querySelector(".app-titlebar");
   const dragRegion = dom.window.document.querySelector(".titlebar-drag-region");
+  const weatherTemp = dom.window.document.querySelector("#weather-temp");
+  const clockTime = dom.window.document.querySelector("#clock-time");
   const closeButton = dom.window.document.querySelector("#win-close");
   const shell = dom.window.document.querySelector("#floating-shell");
   const capsule = dom.window.document.querySelector(".status-capsule");
@@ -1001,46 +1030,185 @@ test("renderer routes manual mail refresh through window.winplate and wires Taur
   ctx.bindTauriDragRegion(titlebar);
   ctx.bindTauriDragRegion(shell, { canDrag: () => !ctx.floatingDocked && !ctx.floatingPinned });
 
-  const pointerDown = (target, button = 0) => {
-    const event = new dom.window.Event("pointerdown", { bubbles: true, cancelable: true });
-    event.button = button;
-    target.dispatchEvent(event);
+  const mouseEvent = (type, { button = 0, detail = 1, clientX = 0, clientY = 0, buttons } = {}) => (
+    new dom.window.MouseEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      button,
+      detail,
+      clientX,
+      clientY,
+      buttons
+    })
+  );
+
+  const dragGesture = (target, { button = 0, detail = 1, dx = 8, dy = 0 } = {}) => {
+    target.dispatchEvent(mouseEvent("mousedown", { button, detail, clientX: 10, clientY: 10, buttons: 1 }));
+    dom.window.document.dispatchEvent(mouseEvent("mousemove", { button, clientX: 10 + dx, clientY: 10 + dy, buttons: 1 }));
+    dom.window.document.dispatchEvent(mouseEvent("mouseup", { button, detail, clientX: 10 + dx, clientY: 10 + dy, buttons: 0 }));
   };
 
-  pointerDown(dragRegion);
+  // Single click / sub-threshold jitter must not trigger dragging.
+  dragGesture(dragRegion, { dx: 2, dy: 2 });
+  assert.equal(dragStarts, 0, "sub-threshold pointer movement must preserve clicks and dblclicks");
+
+  // Double-click must not trigger dragging even with movement.
+  dragGesture(dragRegion, { detail: 2, dx: 12, dy: 0 });
+  assert.equal(dragStarts, 0, "double-click mousedown (detail !== 1) must not drag");
+
+  // Dragging across threshold invokes startDragging once (no double fire across parent titlebar).
+  dragGesture(dragRegion, { dx: 5, dy: 0 });
   assert.equal(dragStarts, 1, "dragging on titlebar drag region invokes startDragging once (no double fire)");
-  pointerDown(titlebar);
+  dragGesture(titlebar, { dx: 0, dy: 6 });
   assert.equal(dragStarts, 2);
-  pointerDown(dragRegion, 2);
+
+  dragGesture(dragRegion, { button: 2, dx: 10 });
   assert.equal(dragStarts, 2, "secondary mouse button must not drag");
-  pointerDown(closeButton);
+  dragGesture(weatherTemp, { dx: 10 });
+  assert.equal(dragStarts, 2, ".titlebar-weather.no-drag must not drag");
+  dragGesture(clockTime, { dx: 10 });
+  assert.equal(dragStarts, 2, ".titlebar-clock.no-drag must not drag");
+  dragGesture(closeButton, { dx: 10 });
   assert.equal(dragStarts, 2, "buttons inside window-controls must not drag");
 
-  pointerDown(capsule);
+  dragGesture(capsule, { dx: 6 });
   assert.equal(dragStarts, 3);
-  pointerDown(moduleLabel);
+  dragGesture(moduleLabel, { dx: 10 });
   assert.equal(dragStarts, 3, ".no-drag descendant must not drag");
-  pointerDown(pinButton);
+  dragGesture(pinButton, { dx: 10 });
   assert.equal(dragStarts, 3, "pin button must not drag");
 
   ctx.floatingPinned = true;
   ctx.syncFloatingDragRegion();
+  assert.equal(shell.hasAttribute("data-drag-region"), false);
+  assert.equal(capsule.hasAttribute("data-drag-region"), false);
   assert.equal(shell.hasAttribute("data-tauri-drag-region"), false);
-  assert.equal(capsule.hasAttribute("data-tauri-drag-region"), false);
-  pointerDown(capsule);
+  dragGesture(capsule, { dx: 10 });
   assert.equal(dragStarts, 3, "pinned floating shell must not drag");
 
   ctx.floatingPinned = false;
   ctx.floatingDocked = true;
   ctx.syncFloatingDragRegion();
-  assert.equal(shell.hasAttribute("data-tauri-drag-region"), false);
-  pointerDown(capsule);
+  assert.equal(shell.hasAttribute("data-drag-region"), false);
+  dragGesture(capsule, { dx: 10 });
   assert.equal(dragStarts, 3, "docked floating shell must not drag");
 
   ctx.floatingDocked = false;
   ctx.syncFloatingDragRegion();
-  assert.equal(shell.hasAttribute("data-tauri-drag-region"), true);
-  assert.equal(capsule.hasAttribute("data-tauri-drag-region"), true);
-  pointerDown(capsule);
+  assert.equal(shell.hasAttribute("data-drag-region"), true);
+  assert.equal(capsule.hasAttribute("data-drag-region"), true);
+  dragGesture(capsule, { dx: 6 });
   assert.equal(dragStarts, 4);
+});
+
+test("floating and tooltip views isolate privileged commands and listeners while flushing ready signal", async () => {
+  const appSource = readSource("app.js");
+  const invokeCalls = [];
+  const createContext = (viewName) => {
+    const storage = new Map([["winplate-theme", "dark"]]);
+    const context = {
+      view: viewName,
+      localStorage: {
+        getItem: (key) => storage.get(key) ?? null,
+        removeItem: (key) => storage.delete(key)
+      },
+      window: {
+        winplate: {
+          getAppearanceSettings: async () => {
+            invokeCalls.push(`${viewName}:appearance_get_settings`);
+            return { theme: "light", accent: "blue", opacity: 0.9, density: "compact" };
+          },
+          getSettings: async () => {
+            invokeCalls.push(`${viewName}:settings_get`);
+            return {
+              appearance: { theme: "dark", accent: "green", opacity: 0.94, density: "comfortable" },
+              modules: { refreshSeconds: { mail: 30 } }
+            };
+          },
+          saveAppearanceSettings: async () => {
+            invokeCalls.push(`${viewName}:appearance_save_settings`);
+          },
+          publishDesktopStatus: async () => {
+            invokeCalls.push(`${viewName}:health_sync_publish_desktop_status`);
+          },
+          setWindowTheme: async () => {
+            invokeCalls.push(`${viewName}:window_set_theme`);
+          },
+          getMailSettings: async () => {
+            invokeCalls.push(`${viewName}:mail_get_settings`);
+            return { configured: true };
+          },
+          getMailOutline: async () => {
+            invokeCalls.push(`${viewName}:mail_get_outline`);
+            return { items: [] };
+          },
+          refreshMailOutline: async () => {
+            invokeCalls.push(`${viewName}:mail_refresh`);
+            return { items: [] };
+          },
+          getMailUnreadCount: async () => {
+            invokeCalls.push(`${viewName}:mail_get_unread_count`);
+            return { unreadCount: 7, availability: "live" };
+          }
+        }
+      },
+      THEME_STORAGE_KEY: "winplate-theme",
+      ACCENT_COLORS: { green: "#10a37f", blue: "#2563eb" },
+      DEFAULT_MAIL_AUTO_REFRESH_SECONDS: 30,
+      themePreference: "system",
+      accentPreference: "green",
+      mailAutoRefreshSeconds: 30,
+      appSettings: {
+        appearance: { theme: "system", accent: "green", opacity: 0.94, density: "comfortable" },
+        modules: { refreshSeconds: { mail: 30 } }
+      },
+      mailSettings: {},
+      mailOutline: { availability: "loading", items: [] },
+      desktopStatusPublishTimer: null,
+      normalizeMailAutoRefreshSeconds: (v) => Number(v) || 30,
+      buildDesktopStatusSnapshot: () => ({ schemaVersion: 1 }),
+      applyMainTheme: () => {},
+      updateCurrentViewDom: () => {},
+      hydrateNotifications: async () => {},
+      setTimeout,
+      clearTimeout,
+      console,
+      Promise,
+      Number,
+      Math,
+      Boolean,
+      Array
+    };
+    vm.runInNewContext([
+      sourceSection(appSource, "function scheduleDesktopStatusPublish()", "function normalizeGithub("),
+      sourceSection(appSource, "async function hydrateAppearanceSettings()", "function themeSelector()"),
+      sourceSection(appSource, "function dockedUnreadMailCount(", "function renderDockedFloating()"),
+      sourceSection(appSource, "async function hydrateMail(", "function changeGithubContributionMonth("),
+      sourceSection(appSource, "async function refreshMailData(", "async function refreshNotificationData(")
+    ].join("\n"), context);
+    return context;
+  };
+
+  const tooltipCtx = createContext("tooltip");
+  await tooltipCtx.hydrateAppearanceSettings();
+  tooltipCtx.scheduleDesktopStatusPublish();
+  await tooltipCtx.hydrateMail({ force: true });
+  await tooltipCtx.refreshMailData({ force: true });
+  await new Promise((resolve) => setTimeout(resolve, 170));
+  assert.deepEqual(invokeCalls, ["tooltip:appearance_get_settings"]);
+
+  invokeCalls.length = 0;
+  const floatingCtx = createContext("floating");
+  floatingCtx.scheduleDesktopStatusPublish();
+  await floatingCtx.hydrateMail({ force: true });
+  await floatingCtx.refreshMailData({ force: true });
+  await new Promise((resolve) => setTimeout(resolve, 170));
+  assert.deepEqual(invokeCalls, ["floating:mail_get_unread_count"]);
+  assert.equal(floatingCtx.dockedUnreadMailCount(), 7);
+
+  const startupTail = appSource.slice(appSource.indexOf('Promise.all([hydrateAppearanceSettings(), hydrateQWeatherUsage()])'));
+  const mainListenerBlock = sourceSection(startupTail, 'if (view === "main") {', 'if (["main", "floating", "tooltip"].includes(view))');
+  assert.match(mainListenerBlock, /window\.winplate\?\.onNavigate\?\./);
+  assert.match(mainListenerBlock, /window\.winplate\?\.onMaximizedChange\?\./);
+  assert.match(startupTail, /window\.winplate\?\.notifyWindowReady\?\./);
 });

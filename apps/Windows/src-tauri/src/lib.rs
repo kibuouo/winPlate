@@ -6,11 +6,13 @@ pub mod windows;
 
 use std::sync::{Arc, Mutex, RwLock};
 
-use tauri::{Emitter, Manager};
-use winplate_health_sync::{ensure_current_exe_firewall_rule, HealthSyncConfig, HealthSyncServer};
+use tauri::{AppHandle, Emitter, Manager};
+use winplate_health_sync::{
+    ensure_current_exe_firewall_rule, HealthSyncConfig, HealthSyncServer, HealthSyncStatus,
+};
 use winplate_local_api::{
-    bind_local_listener, resolve_backend_port, serve_router, ConfigProvider, Database,
-    ImapMailTransport, LocalApiService, ReqwestGitHubTransport, ReqwestWeatherTransport,
+    bind_local_listener, resolve_backend_port, serve_router_with_shutdown, ConfigProvider,
+    Database, ImapMailTransport, LocalApiService, ReqwestGitHubTransport, ReqwestWeatherTransport,
     SystemClock,
 };
 use winplate_monitors::{AntigravityMonitor, CodexMonitor, DeepSeekMonitor, NetworkSpeedMonitor};
@@ -20,8 +22,32 @@ use winplate_settings::{ServiceSettingsManager, WinPlatePaths};
 use crate::state::{AppState, DesktopConfigProvider, ResponseCache, WeatherOperations};
 use crate::windows::WindowManager;
 
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(true)
+        .try_init();
+}
+
+fn sanitize_health_refresh_for_floating(status: &HealthSyncStatus) -> HealthSyncStatus {
+    let mut sanitized = status.clone();
+    sanitized.connection_urls.clear();
+    sanitized.pairing_token = None;
+    sanitized.pairing_payloads = None;
+    sanitized
+}
+
+fn emit_health_refresh(app: &AppHandle, status: &HealthSyncStatus) {
+    let _ = app.emit_to(windows::MAIN_WINDOW_LABEL, "health:refresh", status);
+    let sanitized = sanitize_health_refresh_for_floating(status);
+    let _ = app.emit_to(windows::FLOATING_WINDOW_LABEL, "health:refresh", &sanitized);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    init_tracing();
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             let wm = app.state::<WindowManager>();
@@ -99,6 +125,8 @@ pub fn run() {
 
             let health_sync_holder: Arc<Mutex<Option<Arc<HealthSyncServer>>>> =
                 Arc::new(Mutex::new(None));
+            let (local_api_shutdown_tx, mut local_api_shutdown_rx) =
+                tokio::sync::watch::channel(false);
 
             let state = AppState {
                 paths: Arc::clone(&paths),
@@ -106,6 +134,7 @@ pub fn run() {
                 app_settings,
                 github_username_override,
                 local_api: Arc::clone(&local_api),
+                local_api_shutdown: local_api_shutdown_tx,
                 health_sync: Arc::clone(&health_sync_holder),
                 codex: Arc::new(CodexMonitor::new()),
                 antigravity: Arc::new(AntigravityMonitor::new()),
@@ -116,14 +145,25 @@ pub fn run() {
             };
             app.manage(state);
 
-            // Spawn loopback Axum :8765 server
+            // Spawn loopback Axum :8765 server with graceful shutdown on app exit
             let local_api_http = Arc::clone(&local_api);
             tauri::async_runtime::spawn(async move {
                 let port = resolve_backend_port();
                 match bind_local_listener(port).await {
                     Ok(listener) => {
                         tracing::info!("WinPlate loopback local-api listening on 127.0.0.1:{port}");
-                        if let Err(err) = serve_router(listener, local_api_http).await {
+                        let shutdown = async move {
+                            if !*local_api_shutdown_rx.borrow_and_update() {
+                                while local_api_shutdown_rx.changed().await.is_ok() {
+                                    if *local_api_shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                            }
+                        };
+                        if let Err(err) =
+                            serve_router_with_shutdown(listener, local_api_http, shutdown).await
+                        {
                             tracing::error!("WinPlate local-api HTTP server exited: {err}");
                         }
                     }
@@ -165,7 +205,7 @@ pub fn run() {
                                             .unwrap_or_else(|p| p.into_inner());
                                         *guard = Some(Arc::clone(&server));
                                     }
-                                    let _ = app_health.emit("health:refresh", &initial_status);
+                                    emit_health_refresh(&app_health, &initial_status);
 
                                     let mut health_rx = server.subscribe();
                                     let app_health_rx = app_health.clone();
@@ -173,8 +213,7 @@ pub fn run() {
                                         loop {
                                             match health_rx.recv().await {
                                                 Ok(status) => {
-                                                    let _ = app_health_rx
-                                                        .emit("health:refresh", &status);
+                                                    emit_health_refresh(&app_health_rx, &status);
                                                 }
                                                 Err(
                                                     tokio::sync::broadcast::error::RecvError::Lagged(_),
@@ -222,6 +261,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::window_show_main,
+            commands::app_window_ready,
             commands::settings_get,
             commands::settings_save,
             commands::appearance_get_settings,
@@ -246,6 +286,7 @@ pub fn run() {
             commands::mail_get_settings,
             commands::mail_save_settings,
             commands::mail_get_outline,
+            commands::mail_get_unread_count,
             commands::mail_refresh,
             commands::mail_connect,
             commands::mail_get_message,
@@ -286,12 +327,64 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building WinPlate Tauri application");
 
-    app.run(|app_handle, event| {
-        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { api, .. } => {
             let wm = app_handle.state::<WindowManager>();
             if !wm.is_quitting() {
                 api.prevent_exit();
             }
         }
+        tauri::RunEvent::Exit => {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                state.trigger_local_api_shutdown();
+            }
+        }
+        _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winplate_health_sync::{
+        HealthFreshness, HealthSyncConnectionState, MetricFreshness, MetricFreshnessState,
+    };
+
+    #[test]
+    fn floating_health_refresh_strips_connection_urls_and_pairing_secrets() {
+        let status = HealthSyncStatus {
+            schema_version: 2,
+            state: HealthSyncConnectionState::Waiting,
+            last_received_at: None,
+            last_snapshot_id: None,
+            freshness: HealthFreshness {
+                heart_rate: MetricFreshness {
+                    state: MetricFreshnessState::Unavailable,
+                    age_ms: None,
+                },
+                step_count: MetricFreshness {
+                    state: MetricFreshnessState::Unavailable,
+                    age_ms: None,
+                },
+                active_energy: MetricFreshness {
+                    state: MetricFreshnessState::Unavailable,
+                    age_ms: None,
+                },
+            },
+            heart_rate_history: Vec::new(),
+            error: None,
+            snapshot: None,
+            desktop_status: None,
+            connection_urls: vec!["http://192.168.1.42:8766/api/health/sync".to_string()],
+            pairing_token: Some("secret-token-value".to_string()),
+            pairing_payloads: Some(vec!["winplate://pair?token=secret".to_string()]),
+        };
+
+        let sanitized = sanitize_health_refresh_for_floating(&status);
+        assert!(sanitized.connection_urls.is_empty());
+        assert!(sanitized.pairing_token.is_none());
+        assert!(sanitized.pairing_payloads.is_none());
+        assert_eq!(sanitized.state, HealthSyncConnectionState::Waiting);
+        assert_eq!(status.connection_urls.len(), 1);
+    }
 }

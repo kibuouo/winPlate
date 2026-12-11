@@ -112,7 +112,28 @@ fn unprotect_string_bytes(ciphertext: &[u8]) -> Result<String, DpapiError> {
             }
         }
     };
-    String::from_utf8(decrypted).map_err(|_| DpapiError::InvalidUtf8)
+    let utf8_result = String::from_utf8(decrypted);
+    utf8_result.map_err(|err| {
+        let mut raw = err.into_bytes();
+        // SAFETY: `raw` owns `raw.len()` valid writable bytes.
+        unsafe { volatile_zero_bytes(raw.as_mut_ptr(), raw.len()) };
+        DpapiError::InvalidUtf8
+    })
+}
+
+/// Overwrite `len` contiguous bytes starting at `ptr` with zeros using volatile writes so
+/// the compiler cannot elide clearing sensitive plaintext buffers prior to deallocation.
+///
+/// # Safety
+/// `ptr` must be valid for writes of `len` contiguous bytes (or `len == 0`).
+unsafe fn volatile_zero_bytes(ptr: *mut u8, len: usize) {
+    for offset in 0..len {
+        // SAFETY: Caller guarantees `ptr..ptr + len` is valid for writes.
+        unsafe {
+            std::ptr::write_volatile(ptr.add(offset), 0u8);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Protect raw bytes with Windows DPAPI (current user scope, UI forbidden).
@@ -233,10 +254,10 @@ impl Drop for DpapiBlobGuard {
             // SAFETY: `pbData` was allocated by Windows DPAPI (`LocalAlloc`) and is freed exactly once here.
             unsafe {
                 if self.zeroize_on_drop && self.blob.cbData > 0 {
-                    std::ptr::write_bytes(self.blob.pbData, 0, self.blob.cbData as usize);
+                    volatile_zero_bytes(self.blob.pbData, self.blob.cbData as usize);
                 }
-                let _ = windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(
-                    self.blob.pbData.cast(),
+                let _ = windows::Win32::Foundation::LocalFree(Some(
+                    windows::Win32::Foundation::HLOCAL(self.blob.pbData.cast()),
                 ));
             }
             self.blob.pbData = std::ptr::null_mut();
@@ -361,6 +382,18 @@ mod tests {
             Err(DpapiError::InvalidBase64)
         );
         assert_eq!(decode_encrypted_base64("dpapi:YWJj").unwrap(), b"abc");
+    }
+
+    #[test]
+    fn volatile_zero_bytes_overwrites_entire_buffer() {
+        let mut buf = b"dpapi-plaintext-secret-0123456789".to_vec();
+        // SAFETY: `buf.as_mut_ptr()` is valid for `buf.len()` writable bytes.
+        unsafe { volatile_zero_bytes(buf.as_mut_ptr(), buf.len()) };
+        assert!(buf.iter().all(|&b| b == 0));
+
+        let mut empty: [u8; 0] = [];
+        // SAFETY: zero-length write does not dereference pointer.
+        unsafe { volatile_zero_bytes(empty.as_mut_ptr(), 0) };
     }
 
     #[cfg(windows)]

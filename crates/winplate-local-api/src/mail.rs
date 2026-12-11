@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -33,7 +34,7 @@ static ACTION_REQUIRED_RE: OnceLock<Regex> = OnceLock::new();
 static CHECK_ACTION_RE: OnceLock<Regex> = OnceLock::new();
 
 fn mail_uid_re() -> &'static Regex {
-    MAIL_UID_RE.get_or_init(|| Regex::new(r"^[0-9A-Za-z._:-]{1,80}$").unwrap())
+    MAIL_UID_RE.get_or_init(|| Regex::new(r"^[1-9][0-9]{0,9}$").unwrap())
 }
 
 fn action_required_re() -> &'static Regex {
@@ -51,13 +52,16 @@ fn check_action_re() -> &'static Regex {
 
 pub fn validate_mail_uid(uid: &str) -> Result<String, LocalApiError> {
     let trimmed = uid.trim();
-    if trimmed.is_empty() || !mail_uid_re().is_match(trimmed) {
+    if trimmed.is_empty()
+        || !mail_uid_re().is_match(trimmed)
+        || trimmed.parse::<u32>().ok().filter(|&n| n > 0).is_none()
+    {
         return Err(LocalApiError::BadRequest("邮件 UID 无效".to_string()));
     }
     Ok(trimmed.to_string())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MailConfig {
     pub address: String,
     pub auth_code: String,
@@ -68,6 +72,29 @@ pub struct MailConfig {
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_secure: bool,
+}
+
+impl std::fmt::Debug for MailConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailConfig")
+            .field("address", &self.address)
+            .field(
+                "auth_code",
+                &if self.auth_code.trim().is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("protocol", &self.protocol)
+            .field("imap_host", &self.imap_host)
+            .field("imap_port", &self.imap_port)
+            .field("imap_secure", &self.imap_secure)
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("smtp_secure", &self.smtp_secure)
+            .finish()
+    }
 }
 
 impl MailConfig {
@@ -83,21 +110,23 @@ impl MailConfig {
             .trim()
             .parse::<u16>()
             .unwrap_or(QQ_SMTP_PORT);
+        let imap_host = s.qq_mail_imap_host.trim();
+        let smtp_host = s.qq_mail_smtp_host.trim();
         Self {
             address: s.qq_mail_address,
             auth_code: s.qq_mail_auth_code,
             protocol: "IMAP",
-            imap_host: if s.qq_mail_imap_host.trim().is_empty() {
+            imap_host: if imap_host.is_empty() {
                 QQ_IMAP_HOST.to_string()
             } else {
-                s.qq_mail_imap_host
+                imap_host.to_string()
             },
             imap_port,
             imap_secure: QQ_IMAP_SECURE,
-            smtp_host: if s.qq_mail_smtp_host.trim().is_empty() {
+            smtp_host: if smtp_host.is_empty() {
                 QQ_SMTP_HOST.to_string()
             } else {
-                s.qq_mail_smtp_host
+                smtp_host.to_string()
             },
             smtp_port,
             smtp_secure: QQ_SMTP_SECURE,
@@ -225,7 +254,46 @@ pub trait MailTransport: Send + Sync {
         uid: &str,
         seen: bool,
     ) -> Result<(), LocalApiError>;
+    fn mark_uids_seen(
+        &self,
+        config: &MailConfig,
+        uids: &[String],
+        seen: bool,
+    ) -> Result<(), LocalApiError> {
+        for uid in uids {
+            self.set_seen_flag(config, uid, seen)?;
+        }
+        Ok(())
+    }
     fn mark_all_seen(&self, config: &MailConfig) -> Result<usize, LocalApiError>;
+}
+
+fn connect_tcp_with_fallback<I>(addrs: I, timeout: Duration) -> Result<TcpStream, LocalApiError>
+where
+    I: IntoIterator<Item = SocketAddr>,
+{
+    let mut saw_addr = false;
+    let mut last_err = None;
+    for addr in addrs {
+        saw_addr = true;
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    if !saw_addr {
+        return Err(LocalApiError::BadRequest(
+            "QQ 邮箱 IMAP 连接失败：无法解析主机地址".to_string(),
+        ));
+    }
+    let detail = last_err
+        .map(|err| err.to_string())
+        .unwrap_or_else(|| "无法连接".to_string());
+    Err(LocalApiError::BadRequest(format!(
+        "QQ 邮箱 IMAP 连接失败：{detail}"
+    )))
 }
 
 /// Production QQ Mail IMAP-over-TLS transport using `rustls-connector` + `imap`.
@@ -243,14 +311,11 @@ impl ImapMailTransport {
         }
 
         let addr_str = format!("{}:{}", config.imap_host, config.imap_port);
-        let mut addrs = addr_str
+        let addrs: Vec<SocketAddr> = addr_str
             .to_socket_addrs()
-            .map_err(|err| LocalApiError::BadRequest(format!("QQ 邮箱 IMAP 连接失败：{err}")))?;
-        let addr = addrs.next().ok_or_else(|| {
-            LocalApiError::BadRequest("QQ 邮箱 IMAP 连接失败：无法解析主机地址".to_string())
-        })?;
-        let tcp = TcpStream::connect_timeout(&addr, IMAP_TIMEOUT)
-            .map_err(|err| LocalApiError::BadRequest(format!("QQ 邮箱 IMAP 连接失败：{err}")))?;
+            .map_err(|err| LocalApiError::BadRequest(format!("QQ 邮箱 IMAP 连接失败：{err}")))?
+            .collect();
+        let tcp = connect_tcp_with_fallback(addrs, IMAP_TIMEOUT)?;
         let _ = tcp.set_read_timeout(Some(IMAP_TIMEOUT));
         let _ = tcp.set_write_timeout(Some(IMAP_TIMEOUT));
 
@@ -410,6 +475,22 @@ impl MailTransport for ImapMailTransport {
         uid: &str,
         seen: bool,
     ) -> Result<(), LocalApiError> {
+        self.mark_uids_seen(config, &[uid.to_string()], seen)
+    }
+
+    fn mark_uids_seen(
+        &self,
+        config: &MailConfig,
+        uids: &[String],
+        seen: bool,
+    ) -> Result<(), LocalApiError> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        let safe_uids: Vec<String> = uids
+            .iter()
+            .map(|uid| validate_mail_uid(uid))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut session = Self::open_session(config)?;
         let outcome = (|| {
             session
@@ -420,9 +501,12 @@ impl MailTransport for ImapMailTransport {
             } else {
                 "-FLAGS.SILENT (\\Seen)"
             };
-            session
-                .uid_store(uid, op)
-                .map_err(|_| LocalApiError::BadRequest("邮件已读状态同步失败".to_string()))?;
+            for chunk in safe_uids.chunks(MAIL_SEEN_STORE_CHUNK) {
+                let set = chunk.join(",");
+                session
+                    .uid_store(&set, op)
+                    .map_err(|_| LocalApiError::BadRequest("邮件已读状态同步失败".to_string()))?;
+            }
             Ok(())
         })();
         let _ = session.logout();
@@ -861,13 +945,21 @@ impl MailService {
     }
 
     pub fn sync_mail_notifications(&self, items: &[MailOutlineItem]) -> Result<(), LocalApiError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.db.connect()?;
+        let tx = conn.transaction()?;
         for item in items {
             if item.message_id.is_empty() {
                 continue;
             }
             let notification_id = format!("mail:{}", item.message_id);
             if !item.unread {
-                self.notifications.remove(&notification_id)?;
+                tx.execute(
+                    "DELETE FROM notifications WHERE id = ?1",
+                    rusqlite::params![&notification_id],
+                )?;
                 continue;
             }
             let title = clean_mail_text(&format!("新邮件：{}", item.subject), 180);
@@ -882,29 +974,36 @@ impl MailService {
             } else {
                 Some("https://mail.qq.com/")
             };
-            self.notifications.publish(PublishNotification {
-                id: &notification_id,
-                source: "mail",
-                title: &title,
-                message: &message,
-                level: "info",
-                created_at: if item.sent_at > 0 {
-                    Some(item.sent_at)
-                } else {
-                    None
+            self.notifications.publish_with_connection(
+                &tx,
+                PublishNotification {
+                    id: &notification_id,
+                    source: "mail",
+                    title: &title,
+                    message: &message,
+                    level: "info",
+                    created_at: if item.sent_at > 0 {
+                        Some(item.sent_at)
+                    } else {
+                        None
+                    },
+                    external_url,
+                    metadata: None,
+                    unread: Some(true),
                 },
-                external_url,
-                metadata: None,
-                unread: Some(true),
-            })?;
+            )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
     pub async fn outline(&self, force: bool) -> Result<MailOutlineResponse, LocalApiError> {
         let cfg = MailConfig::from_config(self.config.as_ref());
         if !cfg.is_configured() {
-            let cached = self.cached_mail_outline()?;
+            let this = self.clone_parts();
+            let cached = tokio::task::spawn_blocking(move || this.cached_mail_outline())
+                .await
+                .map_err(|e| LocalApiError::Internal(format!("Mail cache task panicked: {e}")))??;
             return Ok(MailOutlineResponse {
                 source: "unconfigured".to_string(),
                 availability: "unconfigured".to_string(),
@@ -918,7 +1017,10 @@ impl MailService {
         }
 
         if !force {
-            let cached = self.cached_mail_outline()?;
+            let this = self.clone_parts();
+            let cached = tokio::task::spawn_blocking(move || this.cached_mail_outline())
+                .await
+                .map_err(|e| LocalApiError::Internal(format!("Mail cache task panicked: {e}")))??;
             if !cached.is_empty() {
                 let updated_at = cached.iter().filter_map(|i| i.cached_at).max();
                 return Ok(MailOutlineResponse {
@@ -951,8 +1053,16 @@ impl MailService {
 
         match fetched {
             Ok((items, unread_count)) => {
-                self.persist_mail_outline(&items)?;
-                self.sync_mail_notifications(&items)?;
+                let this = self.clone_parts();
+                let items_for_db = items.clone();
+                tokio::task::spawn_blocking(move || {
+                    this.persist_mail_outline(&items_for_db)?;
+                    this.sync_mail_notifications(&items_for_db)
+                })
+                .await
+                .map_err(|e| {
+                    LocalApiError::Internal(format!("Mail persist task panicked: {e}"))
+                })??;
                 Ok(MailOutlineResponse {
                     source: "qq-mail".to_string(),
                     availability: "live".to_string(),
@@ -965,7 +1075,12 @@ impl MailService {
                 })
             }
             Err(err) => {
-                let cached = self.cached_mail_outline()?;
+                let this = self.clone_parts();
+                let cached = tokio::task::spawn_blocking(move || this.cached_mail_outline())
+                    .await
+                    .map_err(|e| {
+                        LocalApiError::Internal(format!("Mail cache task panicked: {e}"))
+                    })??;
                 let updated_at = cached.iter().filter_map(|i| i.cached_at).max();
                 let is_cached = !cached.is_empty();
                 Ok(MailOutlineResponse {
@@ -984,6 +1099,16 @@ impl MailService {
                     error: Some(err.to_string()),
                 })
             }
+        }
+    }
+
+    fn clone_parts(&self) -> Self {
+        Self {
+            db: self.db.clone(),
+            config: Arc::clone(&self.config),
+            clock: Arc::clone(&self.clock),
+            notifications: self.notifications.clone(),
+            transport: Arc::clone(&self.transport),
         }
     }
 
@@ -1009,16 +1134,36 @@ impl MailService {
 
         let detail = build_mail_message_detail(&safe_uid, &raw, &flags, marked_read);
         if marked_read {
-            self.db
-                .update_cached_mail_read_state(&safe_uid, false, self.clock.now_ms())?;
-            self.notifications
-                .set_unread(&format!("mail:{safe_uid}"), false)?;
+            let db = self.db.clone();
+            let notifications = self.notifications.clone();
+            let now_ms = self.clock.now_ms();
+            let uid_db = safe_uid.clone();
+            tokio::task::spawn_blocking(move || {
+                db.update_cached_mail_read_state(&uid_db, false, now_ms)?;
+                notifications.set_unread(&format!("mail:{uid_db}"), false)
+            })
+            .await
+            .map_err(|e| LocalApiError::Internal(format!("Mail cache task panicked: {e}")))??;
         }
         Ok(detail)
     }
 
     pub async fn mark_mail_notification_read(&self, uid: &str) -> Result<(), LocalApiError> {
-        let safe_uid = validate_mail_uid(uid)?;
+        self.mark_mail_notifications_read(&[uid.to_string()]).await
+    }
+
+    pub async fn mark_mail_notifications_read(&self, uids: &[String]) -> Result<(), LocalApiError> {
+        let mut seen_set = HashSet::with_capacity(uids.len());
+        let mut safe_uids = Vec::with_capacity(uids.len());
+        for raw_uid in uids {
+            let valid = validate_mail_uid(raw_uid)?;
+            if seen_set.insert(valid.clone()) {
+                safe_uids.push(valid);
+            }
+        }
+        if safe_uids.is_empty() {
+            return Ok(());
+        }
         let cfg = MailConfig::from_config(self.config.as_ref());
         if !cfg.is_configured() {
             return Err(LocalApiError::BadRequest(
@@ -1026,15 +1171,26 @@ impl MailService {
             ));
         }
         let transport = Arc::clone(&self.transport);
-        let uid_clone = safe_uid.clone();
-        tokio::task::spawn_blocking(move || transport.set_seen_flag(&cfg, &uid_clone, true))
+        let uids_imap = safe_uids.clone();
+        tokio::task::spawn_blocking(move || transport.mark_uids_seen(&cfg, &uids_imap, true))
             .await
             .map_err(|e| LocalApiError::Internal(format!("Mail task panicked: {e}")))??;
 
-        self.db
-            .update_cached_mail_read_state(&safe_uid, false, self.clock.now_ms())?;
-        self.notifications
-            .set_unread(&format!("mail:{safe_uid}"), false)?;
+        let db = self.db.clone();
+        let notifications = self.notifications.clone();
+        let now_ms = self.clock.now_ms();
+        tokio::task::spawn_blocking(move || {
+            for uid in &safe_uids {
+                db.update_cached_mail_read_state(uid, false, now_ms)?;
+            }
+            let notif_ids: Vec<String> = safe_uids.iter().map(|u| format!("mail:{u}")).collect();
+            for notif_id in &notif_ids {
+                notifications.set_unread(notif_id, false)?;
+            }
+            Ok::<_, LocalApiError>(())
+        })
+        .await
+        .map_err(|e| LocalApiError::Internal(format!("Mail cache task panicked: {e}")))??;
         Ok(())
     }
 
@@ -1052,19 +1208,26 @@ impl MailService {
             .await
             .map_err(|e| LocalApiError::Internal(format!("Mail task panicked: {e}")))??;
 
-        self.db
-            .update_cached_mail_read_state(&safe_uid, true, self.clock.now_ms())?;
-        let cached = self.cached_mail_outline()?;
-        if let Some(mut item) = cached
-            .into_iter()
-            .find(|c| c.uid == safe_uid || c.message_id == safe_uid)
-        {
-            item.unread = true;
-            self.sync_mail_notifications(&[item])?;
-        } else {
-            self.notifications
-                .set_unread(&format!("mail:{safe_uid}"), true)?;
-        }
+        let this = self.clone_parts();
+        let uid_db = safe_uid.clone();
+        tokio::task::spawn_blocking(move || {
+            this.db
+                .update_cached_mail_read_state(&uid_db, true, this.clock.now_ms())?;
+            let cached = this.cached_mail_outline()?;
+            if let Some(mut item) = cached
+                .into_iter()
+                .find(|c| c.uid == uid_db || c.message_id == uid_db)
+            {
+                item.unread = true;
+                this.sync_mail_notifications(&[item])?;
+            } else {
+                this.notifications
+                    .set_unread(&format!("mail:{uid_db}"), true)?;
+            }
+            Ok::<_, LocalApiError>(())
+        })
+        .await
+        .map_err(|e| LocalApiError::Internal(format!("Mail cache task panicked: {e}")))??;
 
         Ok(MailMarkUnreadResponse {
             uid: safe_uid,
@@ -1085,31 +1248,37 @@ impl MailService {
             .await
             .map_err(|e| LocalApiError::Internal(format!("Mail task panicked: {e}")))??;
 
-        let existing = self.cached_mail_outline()?;
-        if !existing.is_empty() {
-            let updated: Vec<MailOutlineItem> = existing
-                .into_iter()
-                .map(|mut item| {
-                    item.labels.retain(|l| l != "UNREAD");
-                    item.action = "归档参考".to_string();
-                    item.unread = false;
-                    item
-                })
-                .collect();
-            self.persist_mail_outline(&updated)?;
-        }
+        let this = self.clone_parts();
+        let items = tokio::task::spawn_blocking(move || {
+            let existing = this.cached_mail_outline()?;
+            if !existing.is_empty() {
+                let updated: Vec<MailOutlineItem> = existing
+                    .into_iter()
+                    .map(|mut item| {
+                        item.labels.retain(|l| l != "UNREAD");
+                        item.action = "归档参考".to_string();
+                        item.unread = false;
+                        item
+                    })
+                    .collect();
+                this.persist_mail_outline(&updated)?;
+            }
 
-        let mail_ids = self.notifications.unread_ids(Some("mail"))?;
-        if !mail_ids.is_empty() {
-            self.notifications.mark_many_read(&mail_ids, None)?;
-        }
+            let mail_ids = this.notifications.unread_ids(Some("mail"))?;
+            if !mail_ids.is_empty() {
+                this.notifications.mark_many_read(&mail_ids, None)?;
+            }
+            this.cached_mail_outline()
+        })
+        .await
+        .map_err(|e| LocalApiError::Internal(format!("Mail cache task panicked: {e}")))??;
 
         Ok(MailMarkAllReadResponse {
             source: "qq-mail".to_string(),
             availability: "live".to_string(),
             query: MAIL_QUERY.to_string(),
             window_days: MAIL_WINDOW_DAYS,
-            items: self.cached_mail_outline()?,
+            items,
             unread_count: 0,
             marked_count,
             updated_at: self.clock.now_ms(),
@@ -1142,6 +1311,7 @@ mod tests {
         message_result: Mutex<Option<MockMessageResult>>,
         mark_all_result: Mutex<Option<Result<usize, String>>>,
         seen_calls: Mutex<Vec<(String, bool)>>,
+        seen_batches: Mutex<Vec<(Vec<String>, bool)>>,
         probe_called: Mutex<usize>,
         outline_called: Mutex<usize>,
     }
@@ -1191,6 +1361,23 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((uid.to_string(), seen));
+            Ok(())
+        }
+
+        fn mark_uids_seen(
+            &self,
+            _config: &MailConfig,
+            uids: &[String],
+            seen: bool,
+        ) -> Result<(), LocalApiError> {
+            self.seen_batches
+                .lock()
+                .unwrap()
+                .push((uids.to_vec(), seen));
+            let mut calls = self.seen_calls.lock().unwrap();
+            for uid in uids {
+                calls.push((uid.clone(), seen));
+            }
             Ok(())
         }
 
@@ -1367,9 +1554,101 @@ mod tests {
 
         let raw = b"Subject: Launch\r\nFrom: Kiko <kiko@qq.com>\r\nTo: team@example.com\r\nDate: Thu, 18 Jun 2026 10:20:30 +0800\r\n\r\nPlain body\r\n";
         *transport.message_result.lock().unwrap() = Some(Ok((raw.to_vec(), vec![], false)));
-        let detail = service.read_message("m1", false).await.unwrap();
+        let detail = service.read_message("101", false).await.unwrap();
         assert!(detail.outline.unread);
         assert!(!detail.marked_read);
         assert_eq!(detail.text_body, "Plain body");
+    }
+
+    #[test]
+    fn validate_mail_uid_enforces_rfc3501_nz_number() {
+        for valid in ["1", "11", "101", "4294967295", " 42 "] {
+            assert!(
+                validate_mail_uid(valid).is_ok(),
+                "expected valid uid for {valid:?}"
+            );
+        }
+        for invalid in [
+            "",
+            "   ",
+            "0",
+            "01",
+            "1:99",
+            "1:9999999",
+            "1,2",
+            "*",
+            "m1",
+            "4294967296",
+            "-1",
+            "1a",
+        ] {
+            assert!(
+                validate_mail_uid(invalid).is_err(),
+                "expected rejected uid for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mail_config_redacts_auth_code_in_debug_and_trims_hosts() {
+        let settings = ServiceSettings {
+            qq_mail_address: "user@qq.com".to_string(),
+            qq_mail_auth_code: "super-secret-auth-code".to_string(),
+            qq_mail_imap_host: "  imap.qq.com  ".to_string(),
+            qq_mail_smtp_host: "  smtp.qq.com  ".to_string(),
+            ..Default::default()
+        };
+        let config = MemoryConfigProvider::new(settings);
+        let mail_cfg = MailConfig::from_config(&config);
+        assert_eq!(mail_cfg.imap_host, "imap.qq.com");
+        assert_eq!(mail_cfg.smtp_host, "smtp.qq.com");
+        let debug_str = format!("{mail_cfg:?}");
+        assert!(!debug_str.contains("super-secret-auth-code"));
+        assert!(debug_str.contains("<redacted>"));
+    }
+
+    #[test]
+    fn connect_tcp_with_fallback_tries_subsequent_resolved_addrs() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = listener.local_addr().unwrap();
+        // Find a closed loopback port by binding and immediately dropping an ephemeral socket.
+        let closed_addr = {
+            let tmp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap()
+        };
+        let stream =
+            connect_tcp_with_fallback([closed_addr, live_addr], Duration::from_millis(500))
+                .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), live_addr);
+    }
+
+    #[tokio::test]
+    async fn mark_mail_notifications_read_batches_uids_in_single_session() {
+        let (_dir, service, transport, notifications) = setup_mail_service(true);
+        for uid in ["101", "102", "103"] {
+            notifications
+                .publish(PublishNotification {
+                    id: &format!("mail:{uid}"),
+                    source: "mail",
+                    title: "Mail",
+                    unread: Some(true),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        service
+            .mark_mail_notifications_read(&["101".into(), "102".into(), "103".into()])
+            .await
+            .unwrap();
+        let batches = transport.seen_batches.lock().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0],
+            (
+                vec!["101".to_string(), "102".to_string(), "103".to_string()],
+                true
+            )
+        );
+        assert_eq!(notifications.summary(50).unwrap().unread_count, 0);
     }
 }

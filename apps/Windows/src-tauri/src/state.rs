@@ -89,6 +89,22 @@ impl ResponseCache {
         }
     }
 
+    fn prune_metadata_locked(guard: &mut CacheInner) {
+        let CacheInner {
+            entries,
+            versions,
+            key_locks,
+            ..
+        } = guard;
+        key_locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        versions.retain(|k, _| entries.contains_key(k) || key_locks.contains_key(k));
+    }
+
+    fn prune_unused(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        Self::prune_metadata_locked(&mut guard);
+    }
+
     fn insert(&self, key: &str, value: Value, version: u64) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let current_ver = guard.versions.get(key).copied().unwrap_or(0);
@@ -110,6 +126,7 @@ impl ResponseCache {
                 guard.entries.remove(&evicted);
             }
         }
+        Self::prune_metadata_locked(&mut guard);
     }
 
     pub async fn get_or_fetch<F, Fut>(
@@ -127,29 +144,34 @@ impl ResponseCache {
         }
 
         let lock = self.key_lock(key);
-        let _guard = lock.lock().await;
+        let outcome = {
+            let _guard = lock.lock().await;
 
-        if let Some(cached) = self.get_fresh(key, ttl) {
-            return Ok(cached);
-        }
-
-        let version = self.current_version(key);
-        match fetcher().await {
-            Ok(value) => {
-                if !ttl.is_zero() {
-                    self.insert(key, value.clone(), version);
+            if let Some(cached) = self.get_fresh(key, ttl) {
+                Ok(cached)
+            } else {
+                let version = self.current_version(key);
+                match fetcher().await {
+                    Ok(value) => {
+                        if !ttl.is_zero() {
+                            self.insert(key, value.clone(), version);
+                        }
+                        Ok(value)
+                    }
+                    Err(err) => {
+                        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                        if inner.versions.get(key).copied().unwrap_or(0) == version {
+                            inner.entries.remove(key);
+                            inner.order.retain(|k| k != key);
+                        }
+                        Err(err)
+                    }
                 }
-                Ok(value)
             }
-            Err(err) => {
-                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                if inner.versions.get(key).copied().unwrap_or(0) == version {
-                    inner.entries.remove(key);
-                    inner.order.retain(|k| k != key);
-                }
-                Err(err)
-            }
-        }
+        };
+        drop(lock);
+        self.prune_unused();
+        outcome
     }
 }
 
@@ -263,6 +285,7 @@ pub struct AppState {
     pub app_settings: Arc<RwLock<AppSettings>>,
     pub github_username_override: Arc<RwLock<Option<String>>>,
     pub local_api: Arc<LocalApiService>,
+    pub local_api_shutdown: tokio::sync::watch::Sender<bool>,
     pub health_sync: Arc<Mutex<Option<Arc<HealthSyncServer>>>>,
     pub codex: Arc<CodexMonitor>,
     pub antigravity: Arc<AntigravityMonitor>,
@@ -273,6 +296,16 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn trigger_local_api_shutdown(&self) {
+        let _ = self.local_api_shutdown.send_if_modified(|stopped| {
+            if !*stopped {
+                *stopped = true;
+                true
+            } else {
+                false
+            }
+        });
+    }
     pub fn public_settings_payload(&self) -> Value {
         let app = self
             .app_settings
@@ -434,5 +467,42 @@ mod tests {
         assert!(cache
             .get_fresh("RaceKey", Duration::from_secs(60))
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn response_cache_prunes_unused_key_locks_and_versions() {
+        let cache = ResponseCache::new();
+        for i in 0..(MAX_RESPONSE_CACHE_ENTRIES * 3) {
+            let key = format!("QWeather location search:city-{i}");
+            cache
+                .get_or_fetch(&key, Duration::from_secs(60), move || async move {
+                    Ok(json!({ "city": i }))
+                })
+                .await
+                .unwrap();
+        }
+        let _: Result<Value, String> = cache
+            .get_or_fetch("TransientErrorKey", Duration::from_secs(60), || async {
+                Err("boom".to_string())
+            })
+            .await;
+        let _ = cache
+            .get_or_fetch("ZeroTtlKey", Duration::ZERO, || async {
+                Ok(json!("ephemeral"))
+            })
+            .await;
+
+        let inner = cache.inner.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(inner.entries.len(), MAX_RESPONSE_CACHE_ENTRIES);
+        assert!(
+            inner.key_locks.is_empty(),
+            "idle key_locks should be pruned, found {}",
+            inner.key_locks.len()
+        );
+        assert!(
+            inner.versions.len() <= MAX_RESPONSE_CACHE_ENTRIES,
+            "versions should stay bounded to cached entries, found {}",
+            inner.versions.len()
+        );
     }
 }

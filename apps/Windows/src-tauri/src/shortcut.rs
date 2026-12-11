@@ -46,13 +46,14 @@ pub fn resolve_shortcut_details(exe_path: &Path, icon_path: Option<&Path>) -> Sh
 
 #[cfg(windows)]
 pub fn register_windows_desktop_app() -> Result<PathBuf, String> {
-    use windows::core::{w, Interface, GUID, HSTRING, PCWSTR, PROPVARIANT};
-    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::core::{w, Interface, GUID, HSTRING, PCWSTR};
+    use windows::Win32::Foundation::{PROPERTYKEY, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED,
     };
-    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
     use windows::Win32::UI::Shell::{
         IShellLinkW, SetCurrentProcessExplicitAppUserModelID, ShellLink,
     };
