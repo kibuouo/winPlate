@@ -467,14 +467,13 @@ let notificationFilters = { source: "all", state: "all" };
 let notificationSelection = { id: null, loading: false, data: null, error: "" };
 let notificationAcknowledgement = { id: null, returnFocus: null };
 const dismissedNotificationAcknowledgements = new Set();
-let networkSpeed = {
-  downloadBytesPerSecond: 0,
-  uploadBytesPerSecond: 0,
-  latencyMs: null,
-  status: "获取中",
-  error: "",
-  updatedAt: null
-};
+// Static sample shared by the capsule and its tooltip.
+const networkSpeed = Object.freeze({
+  downloadBytesPerSecond: 1.2 * 1024 * 1024,
+  uploadBytesPerSecond: 128 * 1024,
+  latencyMs: 24,
+  status: "正常"
+});
 let qweatherUsage = { used: 0, total: 50000, remaining: 50000, percent: 0, today: 0, month: "" };
 let qweatherOfficialStats = null;
 let qweatherUsageMessage = "";
@@ -5198,35 +5197,6 @@ function updateFloatingStatusDom(moduleIds = null) {
   bindNotificationStrip();
 }
 
-async function refreshNetworkSpeed() {
-  if (view === "tooltip" || !window.winplate?.getNetworkSpeed) {
-    return;
-  }
-  try {
-    networkSpeed = {
-      ...networkSpeed,
-      ...await window.winplate.getNetworkSpeed()
-    };
-  } catch (error) {
-    networkSpeed = {
-      downloadBytesPerSecond: null,
-      uploadBytesPerSecond: null,
-      latencyMs: null,
-      status: "获取失败",
-      error: error.message,
-      updatedAt: Date.now()
-    };
-  }
-  if (view === "floating") {
-    const label = document.querySelector("#network-module .network-speed");
-    if (label) {
-      label.innerHTML = networkSpeedMarkup();
-    }
-    const module = document.querySelector("#network-module");
-    syncNetworkModuleState(module);
-  }
-}
-
 function bindQWeatherUsageControls() {
   bindWeatherLocationControls();
   const button = document.querySelector("#qweather-verify");
@@ -6569,15 +6539,6 @@ async function refreshNotificationData({ force = false } = {}) {
   return notificationSummary;
 }
 
-async function refreshNetworkData() {
-  await refreshNetworkSpeed();
-  updateModuleHealthDom("network");
-  if (["获取失败", "无连接"].includes(networkSpeed.status)) {
-    throw new Error(networkSpeed.error || networkSpeed.status);
-  }
-  return networkSpeed;
-}
-
 function registerRefreshTasks() {
   if (refreshController.has("github")) return;
   const loaders = {
@@ -6585,7 +6546,7 @@ function registerRefreshTasks() {
     codex: refreshCodexData,
     notifications: refreshNotificationData,
     mail: refreshMailData,
-    network: refreshNetworkData
+    network: () => networkSpeed
   };
   const moduleLoadContext = {
     load: (id, options) => loaders[id](options),
@@ -6616,7 +6577,7 @@ function configureRefreshTasks() {
   refreshController.configure("antigravity", { intervalMs: moduleEnabled("codex") ? 60_000 : 0 });
   refreshController.configure("mail", { intervalMs: moduleEnabled("mail") ? moduleRefreshSeconds("mail") * 1000 : 0 });
   refreshController.configure("notifications", { intervalMs: moduleEnabled("notifications") ? moduleRefreshSeconds("notifications") * 1000 : 0 });
-  refreshController.configure("network", { intervalMs: view === "floating" && moduleEnabled("network") ? moduleRefreshSeconds("network") * 1000 : 0 });
+  refreshController.configure("network", { intervalMs: 0 });
 }
 
 function svgChartPointFromClient(svg, clientX, clientY) {

@@ -49,7 +49,7 @@ const { loadOrCreateHealthSyncToken } = require("./healthSyncToken");
 const { ensureHealthSyncFirewallRule } = require("./healthSyncFirewall");
 const { readCodexUsage } = require("./codexUsage");
 const { readCodexTokenUsage } = require("./codexTokenUsage");
-const { readNetworkSpeed } = require("./networkSpeed");
+
 const { readAntigravityUsage } = require("./antigravityUsage");
 const { readAntigravityTokenUsage } = require("./antigravityTokenUsage");
 const {
@@ -743,7 +743,7 @@ if (!gotLock) {
       if (!healthSyncServer) throw new Error("Windows 健康接收服务未启动");
       return healthSyncServer.setDesktopStatusSnapshot(payload);
     });
-    ipcMain.handle("network:speed", () => readNetworkSpeed());
+
     ipcMain.handle("weather:refresh", () => weatherOperations.run(async () => {
       const response = await fetchWithTimeout("http://127.0.0.1:8765/api/weather/refresh", {
         method: "POST"
