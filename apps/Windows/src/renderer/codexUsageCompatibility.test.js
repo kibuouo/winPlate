@@ -101,3 +101,25 @@ test("a missing-window response preserves a real prior snapshot as Cached, then 
   ctx.appRoot.innerHTML = ctx.dashboardCodexCard();
   assert.deepEqual([...ctx.document.querySelectorAll(".dashboard-codex-chatgpt-service strong")].map((item) => item.textContent), ["ChatGPT", "82%", "--%"]);
 });
+
+test("Antigravity separates model limits and never substitutes a five-hour value for a week", () => {
+  const context = { escapeHtml: String };
+  vm.runInNewContext([
+    section("function normalizePercent(", "function codexDisplayQuota("),
+    section("function progressBar(", "function quotaStatusLamp("),
+    section("function antigravityQuotaRows(", "function agentQuotaCard(")
+  ].join("\n"), context);
+  const usage = {
+    remainingPct: 86,
+    windows: { fiveHour: { remainingPct: 86, resetText: "2h" } }
+  };
+  const single = context.antigravityQuotaRows(usage);
+  assert.doesNotMatch(single, /周额度/);
+  assert.match(single, /5 小时额度[\s\S]*剩余 86%[\s\S]*2h 后重置/);
+  usage.windows.sevenDay = { remainingPct: 41, resetText: "3d" };
+  usage.thirdPartyQuota = { weekly: { remainingPct: 0 }, fiveHour: null };
+  const html = context.antigravityQuotaRows(usage);
+  assert.match(html, /周额度[\s\S]*剩余 41%[\s\S]*3d 后重置/);
+  assert.match(html, /Claude \/ GPT[\s\S]*剩余 0%/);
+  assert.equal(html.match(/5 小时额度/g).length, 1);
+});

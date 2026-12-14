@@ -466,8 +466,7 @@ html[data-theme="light"] .github-icon-light-mode { opacity: 1; }
   display: inline-block;
   vertical-align: middle;
 }
-.agent-brand-icon-openai,
-.agent-brand-icon-antigravity {
+.agent-brand-icon-openai {
   background: currentColor;
   -webkit-mask-position: center;
   -webkit-mask-repeat: no-repeat;
@@ -479,10 +478,6 @@ html[data-theme="light"] .github-icon-light-mode { opacity: 1; }
 .agent-brand-icon-openai {
   -webkit-mask-image: url("../../assets/openai-icon.svg");
   mask-image: url("../../assets/openai-icon.svg");
-}
-.agent-brand-icon-antigravity {
-  -webkit-mask-image: url("../../assets/antigravity-icon.svg");
-  mask-image: url("../../assets/antigravity-icon.svg");
 }
 .agent-brand-icon-img,
 .agent-brand-icon-deepseek {

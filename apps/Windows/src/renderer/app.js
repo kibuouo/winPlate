@@ -2026,13 +2026,11 @@ const githubCardIcon = `
   </span>`;
 function brandIconMarkup(name, className = "") {
   if (!["openai", "deepseek", "antigravity"].includes(name)) return "";
-  // DeepSeek keeps its official blue whale as a full-color image.
-  // OpenAI / Antigravity use monochrome masks that follow the current theme color.
-  if (name === "deepseek") {
-    const classes = ["agent-brand-icon", "agent-brand-icon-deepseek", "agent-brand-icon-img", className]
+  if (name === "deepseek" || name === "antigravity") {
+    const classes = ["agent-brand-icon", `agent-brand-icon-${name}`, "agent-brand-icon-img", className]
       .filter(Boolean)
       .join(" ");
-    return `<img class="${classes}" src="../../assets/deepseek-icon.svg" alt="" aria-hidden="true">`;
+    return `<img class="${classes}" src="../../assets/${name}-icon.svg" alt="" aria-hidden="true">`;
   }
   const classes = ["agent-brand-icon", `agent-brand-icon-${name}`, className].filter(Boolean).join(" ");
   return `<span class="${classes}" aria-hidden="true"></span>`;
@@ -2888,7 +2886,7 @@ function renderTooltip(data = {}) {
     const weekly = windows.sevenDay;
     const antigravity = data.antigravity || {};
     const antigravityFiveHour = antigravity.windows?.fiveHour || null;
-    const antigravityWeekly = antigravity.windows?.sevenDay || antigravity;
+    const antigravityWeekly = antigravity.windows ? antigravity.windows.sevenDay : antigravity;
     const antigravityThirdPartyWeekly = antigravity.thirdPartyQuota?.weekly || null;
     const deepseek = data.deepseek || {};
     const usageStatusLabel = (status) => {
@@ -2954,9 +2952,10 @@ function renderTooltip(data = {}) {
             <span class="codex-tooltip-status ${usageStatusKind(antigravity.status)}">${escapeHtml(usageStatusLabel(antigravity.status))}</span>
           </header>
           <div class="codex-tooltip-rows">
+            ${usageRow("周", antigravityWeekly)}
             ${usageRow("5h", antigravityFiveHour)}
-            ${usageRow("7d", antigravityWeekly)}
-            ${usageRow("3P 7d", antigravityThirdPartyWeekly)}
+            ${usageRow("3P 周", antigravityThirdPartyWeekly)}
+            ${usageRow("3P 5h", antigravity.thirdPartyQuota?.fiveHour)}
           </div>
         </section>
         <section class="codex-tooltip-block codex-tooltip-deepseek">
@@ -3583,7 +3582,15 @@ function dashboardCodexCard() {
             ${sevenDay ? dashboardCodexRow("7 天", sevenDay, { nested: true }) : dashboardCodexRow("7 天", {}, { nested: true })}
           </div>
         </section>
-        ${dashboardCodexRow("Antigravity", antigravity, { icon: antigravityBrandIcon, period: "7 天" })}
+        <section class="dashboard-codex-service" aria-label="Antigravity 用量">
+          <div class="dashboard-codex-service-head">
+            <span class="dashboard-codex-service-title">${antigravityBrandIcon}<strong>Antigravity</strong></span>
+          </div>
+          <div class="dashboard-codex-window-list">
+            ${dashboardCodexRow("周额度", antigravity.windows ? antigravity.windows.sevenDay : antigravity, { nested: true })}
+            ${dashboardCodexRow("5 小时", antigravity.windows?.fiveHour, { nested: true })}
+          </div>
+        </section>
         ${dashboardDeepSeekBalanceColumn()}
       </div>
     </article>`;
@@ -4644,6 +4651,32 @@ function agentTokenUsageCharts(cardId, usage, tint) {
     </div>`;
 }
 
+function antigravityQuotaRows(usage) {
+  const third = usage.thirdPartyQuota;
+  const groups = [
+    ["Gemini", usage.windows ? usage.windows.sevenDay : usage, usage.windows?.fiveHour]
+  ];
+  if (third?.weekly || third?.fiveHour) groups.push(["Claude / GPT", third.weekly, third.fiveHour]);
+
+  const row = (label, quota) => {
+    const pct = normalizePercent(quota?.remainingPct);
+    const reset = quota?.resetText ? `${escapeHtml(quota.resetText)} 后重置` : "重置时间未知";
+    return `<div class="agy-limit">
+      <span>${label}</span>
+      <strong>${pct === null ? "暂无数据" : `剩余 ${pct}%`}</strong>
+      ${pct === null ? "" : progressBar(pct, "agent-quota-progress")}
+      <small>${pct === null ? "" : reset}</small>
+    </div>`;
+  };
+  return groups.map(([name, week, hours]) => `
+    <section class="agy-group">
+      <h3>${name}</h3>
+      <div class="agy-limits">
+        ${week || !hours ? row("周额度", week) : ""}
+        ${hours ? row("5 小时额度", hours) : ""}
+      </div>
+    </section>`).join("");
+}
 function agentQuotaCard({
   id,
   name,
@@ -4674,9 +4707,10 @@ function agentQuotaCard({
           ${serviceHealthBadge(meta.kind)}
         </div>
       </header>
+      ${id === "antigravity" ? antigravityQuotaRows(status) : `
       <div class="agent-quota-primary ${meta.kind === "loading" || meta.kind === "error" ? "muted" : ""}">${escapeHtml(primary)}</div>
       <p class="agent-quota-secondary">${escapeHtml(secondary)}</p>
-      ${progress == null ? "" : progressBar(progress, "agent-quota-progress")}
+      ${progress == null ? "" : progressBar(progress, "agent-quota-progress")}`}
       ${tokenUsage ? agentTokenUsageCharts(id, tokenUsage, tint) : ""}
     </article>`;
 }
@@ -4689,9 +4723,6 @@ function buildAgentUsageItems() {
   const codexStatus = codex;
   const deepseek = statusData.deepseek || {};
   const antigravity = statusData.antigravity || mockStatus.antigravity;
-  const agySevenDay = antigravity.windows?.sevenDay || antigravity;
-  const agyFiveHour = antigravity.windows?.fiveHour || null;
-  const agyThirdPartyWeekly = antigravity.thirdPartyQuota?.weekly || null;
   const balance = primaryDeepSeekBalance(deepseek);
   const amount = balance
     ? `${deepseekCurrencySymbol(balance.currency)}${formatDeepSeekBalance(balance)}`
@@ -4702,17 +4733,6 @@ function buildAgentUsageItems() {
     sevenDay?.resetText ? `重置 ${String(sevenDay.resetText).replace(/^in\s+/i, "")}` : null,
     fiveHour && Number.isFinite(fiveHour.remainingPct)
       ? `5 小时 ${Math.round(fiveHour.remainingPct)}%`
-      : null
-  ].filter(Boolean).join(" · ");
-
-  const antigravitySecondary = [
-    "7 天剩余",
-    agySevenDay?.resetText ? `重置 ${String(agySevenDay.resetText).replace(/^in\s+/i, "")}` : null,
-    agyFiveHour && Number.isFinite(agyFiveHour.remainingPct)
-      ? `5 小时 ${Math.round(agyFiveHour.remainingPct)}%`
-      : null,
-    agyThirdPartyWeekly && Number.isFinite(agyThirdPartyWeekly.remainingPct)
-      ? `Claude/GPT ${Math.round(agyThirdPartyWeekly.remainingPct)}%`
       : null
   ].filter(Boolean).join(" · ");
 
@@ -4742,10 +4762,7 @@ function buildAgentUsageItems() {
       name: "Antigravity",
       via: "via Antigravity CLI",
       icon: antigravityBrandIcon,
-      primary: Number.isFinite(agySevenDay?.remainingPct) ? `${Math.round(agySevenDay.remainingPct)}%` : "--%",
-      secondary: antigravitySecondary || "7 天剩余",
       status: antigravity,
-      progress: agySevenDay?.remainingPct ?? null,
       tokenUsage: antigravityTokenUsage,
       tint: "#10b981",
       featured: true,

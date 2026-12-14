@@ -296,3 +296,25 @@ html[data-theme="light"] .deepseek-compact-card,
 html[data-theme="light"] .antigravity-usage-panel .usage-window-card {
   background: rgba(255, 255, 255, .5);
 }
+.agy-group h3 { margin: 0 0 8px; font-size: 14px; }
+.agy-group + .agy-group { border-top: 1px solid var(--border); padding-top: 12px; }
+.agy-limits { display: grid; gap: 12px; }
+.agy-limit {
+  display: grid;
+  grid-template-columns: 7em minmax(48px, 1fr) 7em 9em;
+  gap: 10px;
+  align-items: center;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.agy-limit strong { grid-column: 3; text-align: right; }
+.agy-limit .agent-quota-progress { grid-area: 1 / 2; }
+.agy-limit .agent-quota-progress span { background: #4285f4; }
+.agy-limit small { color: var(--text-muted); text-align: right; font-size: 12px; }
+.agy-group { container-type: inline-size; }
+@container (max-width: 440px) {
+  .agy-limit { grid-template-columns: 1fr auto; gap: 6px; }
+  .agy-limit strong { grid-column: 2; }
+  .agy-limit .agent-quota-progress { grid-area: 2 / 1; }
+  .agy-limit small { grid-column: 2; }
+}

@@ -97,8 +97,8 @@ test("overview cards navigate to their module while preserving nested controls a
 test("Antigravity renders the remaining quota derived from agy CLI usage", () => {
   const source = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
 
-  assert.match(source, /usageRow\("7d", antigravityWeekly\)/);
-  assert.match(source, /dashboardCodexRow\("Antigravity", antigravity, \{ icon: antigravityBrandIcon, period: "7 天" \}\)/);
+  assert.match(source, /usageRow\("周", antigravityWeekly\)/);
+  assert.match(source, /dashboardCodexRow\("周额度", antigravity\.windows/);
   assert.match(source, /id: "antigravity"/);
   assert.match(source, /const percentage = normalizePercent\(usage\?\.remainingPct\)/);
 });
@@ -111,7 +111,7 @@ test("overview groups ChatGPT quota windows below their provider", () => {
   assert.match(dashboardSource, /<strong>ChatGPT<\/strong>/);
   assert.match(dashboardSource, /dashboardCodexRow\("5 小时", fiveHour, \{ nested: true \}\)/);
   assert.match(dashboardSource, /dashboardCodexRow\("7 天", sevenDay, \{ nested: true \}\)/);
-  assert.match(dashboardSource, /dashboardCodexRow\("Antigravity", antigravity, \{ icon: antigravityBrandIcon, period: "7 天" \}\)/);
+  assert.match(dashboardSource, /dashboardCodexRow\("5 小时", antigravity\.windows\?\.fiveHour/);
   assert.doesNotMatch(dashboardSource, /ChatGPT · |dashboard-card-heading|codex-card-icon/);
   assert.match(dashboardSource, /serviceHealthBadge\(dashboardServiceHealthKind\("codex"\)\)/);
   assert.match(styles, /\.dashboard-codex-window-list\s*\{/);
