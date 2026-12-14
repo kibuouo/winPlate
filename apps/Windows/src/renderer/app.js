@@ -2939,8 +2939,8 @@ function renderTooltip(data = {}) {
             <span class="codex-tooltip-status ${usageStatusKind(data.status)}">${escapeHtml(usageStatusLabel(data.status))}</span>
           </header>
           <div class="codex-tooltip-rows">
+            ${usageRow("周", weekly)}
             ${usageRow("5h", fiveHour)}
-            ${usageRow("7d", weekly)}
           </div>
         </section>
         <section class="codex-tooltip-block">
@@ -3578,8 +3578,8 @@ function dashboardCodexCard() {
             ${serviceHealthBadge(dashboardServiceHealthKind("codex"))}
           </div>
           <div class="dashboard-codex-window-list">
-            ${fiveHour ? dashboardCodexRow("5 小时", fiveHour, { nested: true }) : ""}
-            ${sevenDay ? dashboardCodexRow("7 天", sevenDay, { nested: true }) : dashboardCodexRow("7 天", {}, { nested: true })}
+            ${dashboardCodexRow("周额度", sevenDay, { nested: true })}
+            ${dashboardCodexRow("5 小时", fiveHour, { nested: true })}
           </div>
         </section>
         <section class="dashboard-codex-service" aria-label="Antigravity 用量">
@@ -4651,32 +4651,39 @@ function agentTokenUsageCharts(cardId, usage, tint) {
     </div>`;
 }
 
-function antigravityQuotaRows(usage) {
-  const third = usage.thirdPartyQuota;
-  const groups = [
-    ["Gemini", usage.windows ? usage.windows.sevenDay : usage, usage.windows?.fiveHour]
-  ];
-  if (third?.weekly || third?.fiveHour) groups.push(["Claude / GPT", third.weekly, third.fiveHour]);
-
+function agentLimitGroup(name, week, hours) {
   const row = (label, quota) => {
     const pct = normalizePercent(quota?.remainingPct);
-    const reset = quota?.resetText ? `${escapeHtml(quota.resetText)} 后重置` : "重置时间未知";
-    return `<div class="agy-limit">
+    const reset = quota?.resetText ? `${escapeHtml(String(quota.resetText).replace(/^in\s+/i, ""))} 后重置` : "重置时间未知";
+    return `<div class="agent-limit">
       <span>${label}</span>
       <strong>${pct === null ? "暂无数据" : `剩余 ${pct}%`}</strong>
       ${pct === null ? "" : progressBar(pct, "agent-quota-progress")}
       <small>${pct === null ? "" : reset}</small>
     </div>`;
   };
-  return groups.map(([name, week, hours]) => `
-    <section class="agy-group">
-      <h3>${name}</h3>
-      <div class="agy-limits">
+  return `
+    <section class="agent-limit-group">
+      ${name ? `<h3>${escapeHtml(name)}</h3>` : ""}
+      <div class="agent-limits">
         ${week || !hours ? row("周额度", week) : ""}
         ${hours ? row("5 小时额度", hours) : ""}
       </div>
-    </section>`).join("");
+    </section>`;
 }
+
+function agentQuotaRows(id, usage) {
+  if (id === "chatgpt") {
+    const { sevenDay, fiveHour } = codexQuotaWindows(usage);
+    return agentLimitGroup("", sevenDay, fiveHour);
+  }
+  if (id !== "antigravity") return "";
+  const third = usage.thirdPartyQuota;
+  const week = usage.windows ? usage.windows.sevenDay : usage;
+  return agentLimitGroup("Gemini", week, usage.windows?.fiveHour)
+    + (third?.weekly || third?.fiveHour ? agentLimitGroup("Claude / GPT", third.weekly, third.fiveHour) : "");
+}
+
 function agentQuotaCard({
   id,
   name,
@@ -4685,7 +4692,6 @@ function agentQuotaCard({
   primary,
   secondary,
   status,
-  progress = null,
   tokenUsage = null,
   tint = "#4f8cff",
   featured = false,
@@ -4707,34 +4713,21 @@ function agentQuotaCard({
           ${serviceHealthBadge(meta.kind)}
         </div>
       </header>
-      ${id === "antigravity" ? antigravityQuotaRows(status) : `
+      ${agentQuotaRows(id, status) || `
       <div class="agent-quota-primary ${meta.kind === "loading" || meta.kind === "error" ? "muted" : ""}">${escapeHtml(primary)}</div>
-      <p class="agent-quota-secondary">${escapeHtml(secondary)}</p>
-      ${progress == null ? "" : progressBar(progress, "agent-quota-progress")}`}
+      <p class="agent-quota-secondary">${escapeHtml(secondary)}</p>`}
       ${tokenUsage ? agentTokenUsageCharts(id, tokenUsage, tint) : ""}
     </article>`;
 }
 
 function buildAgentUsageItems() {
   const codex = statusData.codex || {};
-  const windows = codex.windows || {};
-  const sevenDay = windows.sevenDay || codexDisplayQuota(codex);
-  const fiveHour = windows.fiveHour || null;
-  const codexStatus = codex;
   const deepseek = statusData.deepseek || {};
   const antigravity = statusData.antigravity || mockStatus.antigravity;
   const balance = primaryDeepSeekBalance(deepseek);
   const amount = balance
     ? `${deepseekCurrencySymbol(balance.currency)}${formatDeepSeekBalance(balance)}`
     : "¥--";
-
-  const chatSecondary = [
-    "7 天剩余",
-    sevenDay?.resetText ? `重置 ${String(sevenDay.resetText).replace(/^in\s+/i, "")}` : null,
-    fiveHour && Number.isFinite(fiveHour.remainingPct)
-      ? `5 小时 ${Math.round(fiveHour.remainingPct)}%`
-      : null
-  ].filter(Boolean).join(" · ");
 
   const deepSecondary = deepseek.status === "Normal"
     ? `正常 · ${relativeUpdatedAt(deepseek.updatedAt)}`
@@ -4748,14 +4741,11 @@ function buildAgentUsageItems() {
       name: "ChatGPT",
       via: "via Codex",
       icon: openaiBrandIcon,
-      primary: Number.isFinite(sevenDay?.remainingPct) ? `${Math.round(sevenDay.remainingPct)}%` : "--%",
-      secondary: chatSecondary || "7 天剩余",
-      status: codexStatus,
-      progress: sevenDay?.remainingPct ?? null,
+      status: codex,
       tokenUsage: codexTokenUsage,
       tint: "#4f8cff",
       featured: true,
-      updatedAt: codexStatus.updatedAt
+      updatedAt: codex.updatedAt
     },
     {
       id: "antigravity",
@@ -4776,7 +4766,6 @@ function buildAgentUsageItems() {
       primary: amount,
       secondary: deepSecondary,
       status: deepseek,
-      progress: null,
       tokenUsage: null,
       tint: "#8b5cf6",
       featured: false,

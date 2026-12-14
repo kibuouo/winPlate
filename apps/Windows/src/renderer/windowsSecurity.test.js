@@ -110,7 +110,7 @@ test("overview groups ChatGPT quota windows below their provider", () => {
   assert.match(dashboardSource, /dashboard-codex-service dashboard-codex-chatgpt-service/);
   assert.match(dashboardSource, /<strong>ChatGPT<\/strong>/);
   assert.match(dashboardSource, /dashboardCodexRow\("5 小时", fiveHour, \{ nested: true \}\)/);
-  assert.match(dashboardSource, /dashboardCodexRow\("7 天", sevenDay, \{ nested: true \}\)/);
+  assert.match(dashboardSource, /dashboardCodexRow\("周额度", sevenDay, \{ nested: true \}\)/);
   assert.match(dashboardSource, /dashboardCodexRow\("5 小时", antigravity\.windows\?\.fiveHour/);
   assert.doesNotMatch(dashboardSource, /ChatGPT · |dashboard-card-heading|codex-card-icon/);
   assert.match(dashboardSource, /serviceHealthBadge\(dashboardServiceHealthKind\("codex"\)\)/);
@@ -118,7 +118,7 @@ test("overview groups ChatGPT quota windows below their provider", () => {
   assert.match(styles, /\.dashboard-codex-window-nested/);
 });
 
-test("Agent workspace prefers 7d remaining and token trends without DeepSeek chat", () => {
+test("Agent workspace shows both quota periods and token trends without DeepSeek chat", () => {
   const appSource = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
   const styles = readStyles();
   const preloadSource = fs.readFileSync(path.join(__dirname, "..", "preload", "preload.js"), "utf8");
@@ -128,7 +128,7 @@ test("Agent workspace prefers 7d remaining and token trends without DeepSeek cha
   assert.match(appSource, /function agentTokenUsageCharts\(/);
   assert.match(appSource, /function dashboardDeepSeekBalanceColumn\(\)/);
   assert.match(appSource, /windows\.fiveHour \|\| null/);
-  assert.match(appSource, /7 天剩余/);
+  assert.match(appSource, /agentLimitGroup\("", sevenDay, fiveHour\)/);
   assert.match(appSource, /ChatGPT、DeepSeek、Antigravity 的用量与额度/);
   assert.match(appSource, /getCodexTokenUsage|refreshCodexTokenUsageData/);
   assert.match(styles, /\.agent-token-hover-card\[hidden\]\s*\{\s*display:\s*none/);
