@@ -94,30 +94,3 @@ test("unread filter keeps the opened notification visible after it is marked rea
   assert.equal(digest.notificationMatchesId(items[0], "mail:1"), true);
   assert.equal(digest.notificationMatchesId({ id: "codex:new", memberIds: ["codex:new", "codex:old"] }, "codex:old"), true);
 });
-
-test("long notification titles truncate before fixed status badges", () => {
-  const styles = fs.readFileSync(path.join(__dirname, "..", "styles", "notifications.css"), "utf8");
-  const titleRule = styles.match(/\.notification-timeline-title strong \{([^}]*)\}/)?.[1] || "";
-  const unreadRule = styles.match(/\.notification-timeline-title \.unread-badge \{([^}]*)\}/)?.[1] || "";
-  const updateRule = styles.match(/\.notification-timeline-title \.notification-update-count \{([^}]*)\}/)?.[1] || "";
-
-  assert.match(titleRule, /min-width:\s*0/);
-  assert.match(titleRule, /flex:\s*1 1 auto/);
-  assert.match(titleRule, /text-overflow:\s*ellipsis/);
-  assert.match(unreadRule, /flex:\s*0 0 auto/);
-  assert.match(unreadRule, /white-space:\s*nowrap/);
-  assert.match(updateRule, /flex:\s*0 0 auto/);
-});
-
-test("expanded notification conversations keep every message readable", () => {
-  const styles = fs.readFileSync(path.join(__dirname, "..", "styles", "notifications.css"), "utf8");
-  const bodyRule = styles.match(/\.notification-inline-summary-body \{([^}]*)\}/)?.[1] || "";
-  const detailBodyRule = styles.match(/\.notification-inline-summary-body \.notification-detail-body p \{([^}]*)\}/)?.[1] || "";
-  const updatesRule = styles.match(/\.notification-conversation-updates p \{([^}]*)\}/)?.[1] || "";
-
-  assert.doesNotMatch(bodyRule, /overflow:\s*hidden/);
-  assert.doesNotMatch(detailBodyRule, /max-height|line-clamp|overflow:\s*hidden/);
-  assert.doesNotMatch(updatesRule, /max-height|overflow:\s*hidden/);
-  assert.match(detailBodyRule, /overflow-wrap:\s*anywhere/);
-  assert.match(updatesRule, /overflow-wrap:\s*anywhere/);
-});

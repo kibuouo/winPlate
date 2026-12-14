@@ -36,6 +36,7 @@
     "check": "npm run check:frontend && npm run check:backend",
     "check:frontend": "npm run test:tooling && npm run check --workspace @winplate/windows-electron && npm run test:layout && npm test --workspace @winplate/core --workspace @winplate/shared-types --workspace @winplate/icons",
     "check:backend": "npm run backend:test",
+    "test:docs": "node --test scripts/documentation.test.js",
     "test:layout": "node --test scripts/workspaceLayout.test.js",
     "audit:runtime": "npm audit --omit=dev",
     "audit:all": "npm audit",

@@ -7,6 +7,8 @@ const repositoryRoot = path.resolve(__dirname, '..');
 
 const requiredBoundaries = [
   'apps/Windows',
+  'apps/Windows/src/main/main.js',
+  'apps/Windows/assets/icon.ico',
   'apps/macOS',
   'apps/macOS/WinPlate',
   'apps/iOS',
@@ -17,25 +19,12 @@ const requiredBoundaries = [
   'backend/local-api',
 ];
 
-const expectedWorkspaces = [
-  'apps/Windows',
-  'packages/core',
-  'packages/shared-types',
-  'packages/icons',
-];
-
 const expectedWorkspaceNames = new Map([
   ['apps/Windows', '@winplate/windows-electron'],
   ['packages/core', '@winplate/core'],
   ['packages/shared-types', '@winplate/shared-types'],
   ['packages/icons', '@winplate/icons'],
 ]);
-
-const architectureDocs = [
-  'docs/architecture.md',
-  'docs/notification-center.md',
-  'docs/platform-roadmap.md',
-];
 
 function readManifest(relativePath) {
   return JSON.parse(
@@ -47,7 +36,7 @@ test('root declares the exact application and package workspaces', () => {
   const rootManifest = readManifest('.');
 
   assert.equal(rootManifest.private, true);
-  assert.deepEqual(rootManifest.workspaces, expectedWorkspaces);
+  assert.deepEqual(rootManifest.workspaces, [...expectedWorkspaceNames.keys()]);
 });
 
 test('every workspace has a private uniquely named manifest', () => {
@@ -73,19 +62,14 @@ test('multi-platform workspace boundaries exist', () => {
   }
 });
 
-test('Windows Electron source and assets live inside their application workspace', () => {
-  assert.equal(fs.existsSync(path.join(repositoryRoot, 'apps/Windows/src/main/main.js')), true);
-  assert.equal(fs.existsSync(path.join(repositoryRoot, 'apps/Windows/assets/icon.ico')), true);
-});
-
 test('platform clients cannot import each other', () => {
   const windowsRoot = path.join(repositoryRoot, 'apps/Windows');
   const sourceFiles = [];
   const collect = (directory) => {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       const target = path.join(directory, entry.name);
-      if (entry.isDirectory() && entry.name !== 'node_modules') collect(target);
-      else if (/\.(?:js|json|css|html)$/.test(entry.name) && !entry.name.endsWith(".test.js")) {
+      if (entry.isDirectory() && !['node_modules', 'dist', 'build', 'test-support'].includes(entry.name)) collect(target);
+      else if (/\.(?:js|mjs|cjs|json|css|html)$/.test(entry.name) && !entry.name.endsWith(".test.js")) {
         sourceFiles.push(target);
       }
     }
@@ -94,15 +78,7 @@ test('platform clients cannot import each other', () => {
   collect(windowsRoot);
   for (const file of sourceFiles) {
     const content = fs.readFileSync(file, 'utf8');
-    assert.doesNotMatch(content, /macos\/|electron-menubar|createMacMenuBar|platform-darwin|["']darwin["']/);
+    assert.doesNotMatch(content, /macos\/|electron-menubar|createMacMenuBar|platform-darwin|menubar:update-temperature|menubar:hide|appPreferences|["']darwin["']/);
   }
   assert.equal(fs.existsSync(path.join(repositoryRoot, 'apps/macOS/electron-menubar')), false);
-});
-
-test('README links every required architecture document', () => {
-  const readme = fs.readFileSync(path.join(repositoryRoot, 'README.md'), 'utf8');
-  for (const document of architectureDocs) {
-    assert.equal(fs.existsSync(path.join(repositoryRoot, document)), true, `missing ${document}`);
-    assert.match(readme, new RegExp(document.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-  }
 });

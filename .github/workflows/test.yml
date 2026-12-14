@@ -8,6 +8,15 @@ permissions:
   contents: read
 
 jobs:
+  documentation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - run: npm run test:docs
+
   windows:
     name: Windows / pinned Node and Python toolchain
     runs-on: windows-latest
@@ -81,6 +90,9 @@ jobs:
 
       - name: Run repository checks
         run: npm run check
+
+      - name: Test iOS renewal safeguards
+        run: python3 -m unittest discover -s apps/iOS/scripts -p 'test_*.py'
 
       - name: Run native macOS tests
         run: npm run macos:test

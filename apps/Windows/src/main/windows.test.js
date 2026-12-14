@@ -233,3 +233,36 @@ test("heart capsule preview uses a dedicated tooltip size instead of the system 
   assert.equal(tooltip.getBounds().width, 252);
   assert.notEqual(tooltip.getBounds().width, 200);
 });
+
+test("provider previews use dedicated sizes when switching tooltip content", () => {
+  const windows = loadWindows();
+  windows.createFloatingWindow();
+  for (const [type, width, height] of [
+    ["github", 360, 276], ["network", 260, 176], ["codex", 276, 224], ["notifications", 320, 224]
+  ]) {
+    windows.showTooltipWindow({
+      anchor: { x: 40, y: 12, width: 48, height: 24, relativeToFloatingWindow: true },
+      data: { type }
+    });
+    const bounds = windows.createTooltipWindow().getBounds();
+    assert.deepEqual([bounds.width, bounds.height], [width, height], type);
+  }
+});
+
+test("IPC ownership requires matching live window and live web contents", () => {
+  const windows = loadWindows();
+  const main = windows.createMainWindow("dark");
+  const floating = windows.createFloatingWindow();
+  for (const [owns, surface, other] of [
+    [windows.ownsMainWindowSender, main, floating],
+    [windows.ownsFloatingWindowSender, floating, main]
+  ]) {
+    assert.equal(owns(surface.webContents), true);
+    assert.equal(owns(other.webContents), false);
+    surface.webContents.isDestroyed = () => true;
+    assert.equal(owns(surface.webContents), false);
+    surface.webContents.isDestroyed = () => false;
+    surface.isDestroyed = () => true;
+    assert.equal(owns(surface.webContents), false);
+  }
+});

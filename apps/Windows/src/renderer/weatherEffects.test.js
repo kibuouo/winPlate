@@ -49,3 +49,32 @@ test("static weather scenes skip the animation loop", () => {
   assert.equal(sceneNeedsAnimation({ scene: "rain", intensity: 1, density: 1 }), true);
   assert.equal(sceneNeedsAnimation({ scene: "storm", intensity: 1, density: 1 }), true);
 });
+
+test("weather pauses while typing or hidden and releases its canvas on unmount", async t => {
+  const { rendererPage } = require("../../test-support/rendererHarness.cjs");
+  const { window, root } = await rendererPage(t);
+  const { document, WinPlateWeatherEffects: effects } = window;
+  root.innerHTML = '<input><canvas class="weather-scene-canvas" data-scene="storm"></canvas>';
+  const canvas = root.querySelector("canvas");
+  canvas.getContext = () => ({
+    setTransform() {}, clearRect() {}, beginPath() {}, arc() {}, ellipse() {}, fill() {},
+    fillRect() {}, moveTo() {}, lineTo() {}, stroke() {},
+    createLinearGradient: () => ({ addColorStop() {} })
+  });
+  canvas.getBoundingClientRect = () => ({ width: 1200, height: 700 });
+  document.hasFocus = () => true;
+  const paused = () => document.documentElement.classList.contains("weather-effects-paused");
+  effects.mountWeatherEffects(root);
+  assert.equal(paused(), false);
+  assert.ok(canvas.width > 1 && canvas.width <= 720);
+  assert.ok(MAX_PARTICLES <= 64);
+  root.querySelector("input").focus();
+  assert.equal(paused(), true);
+  root.querySelector("input").blur();
+  Object.defineProperty(document, "hidden", { value: true });
+  document.dispatchEvent(new window.Event("visibilitychange"));
+  assert.equal(paused(), true);
+  effects.unmountWeatherEffects(root);
+  assert.equal(canvas.width, 1);
+  assert.equal(canvas.height, 1);
+});

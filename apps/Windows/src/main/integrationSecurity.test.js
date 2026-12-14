@@ -9,72 +9,34 @@ function readMain() {
   return fs.readFileSync(mainPath, "utf8");
 }
 
-function escapeRegExp(value) {
-  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
+const { boot } = require("../../test-support/mainHarness.cjs");
 
-test("captures process overrides and builds the migration store before lifecycle injection", () => {
-  const main = readMain();
-  const capture = main.indexOf("processServiceEnvironment");
-  const migration = main.indexOf("await createServiceSettingsMigration({");
-  const lifecycle = main.indexOf("createServiceSettingsLifecycle({");
-  const load = main.indexOf("await serviceSettingsLifecycle.loadForStartup()");
-  const python = main.indexOf("await startPythonService({");
-
-  assert.notEqual(capture, -1);
-  assert.notEqual(migration, -1);
-  assert.notEqual(lifecycle, -1);
-  assert.notEqual(load, -1);
-  assert.notEqual(python, -1);
-  assert.equal(capture < migration && migration < lifecycle && lifecycle < load && load < python, true);
-  assert.match(main, /safeStorage/);
-  assert.match(main, /targetEnvironment: process\.env/);
-  assert.match(main, /externalEnvironment: processServiceEnvironment/);
-  assert.match(main, /platform: process\.platform/);
-  assert.match(main, /serviceSettingsFileExists/);
-  assert.match(main, /readWindowsServiceEnvironment/);
-  assert.match(main, /serviceSettingsLifecycle/);
-  assert.match(main, /isPackaged: app\.isPackaged/);
-  assert.match(main, /userDataPath: app\.getPath\("userData"\)/);
-  assert.equal((main.match(/ipcMain\.handle\("deepseek:(?:get-settings|save-settings|usage)"/g) || []).length, 0);
+test("startup preserves environment overrides, loads settings before Python and registers each surface once", async () => {
+  const { calls, events, env, lifecycle, migration, backend, summary, manager, invoke } = await boot();
+  assert.deepEqual(calls.filter(name => ["policy", "migration", "lifecycle", "load", "python"].includes(name)),
+    ["policy", "migration", "lifecycle", "load", "python"]);
+  assert.equal(migration.platform, "win32");
+  assert.equal(lifecycle.externalEnvironment.GITHUB_TOKEN, "override");
+  assert.equal(lifecycle.targetEnvironment, env);
+  assert.equal(backend.isPackaged, true);
+  assert.equal(backend.userDataPath, "userData");
+  for (const surface of ["createMainWindow", "createFloatingWindow", "tray"]) {
+    assert.equal(calls.filter(name => name === surface).length, 1);
+  }
+  assert.equal(typeof events.get("activate"), "function");
+  assert.equal(summary.store, manager);
+  assert.equal(typeof summary.onUpdated, "function");
+  assert.deepEqual(Object.keys(summary).sort(), ["onUpdated", "store"]);
+  assert.doesNotMatch(readMain(), /deepseekChatClient|deepseekTokenUsage|chat\/completions|notifications:(?:get|refresh)-smart-brief|deepseek:test-chat/);
+  assert.equal((await invoke("settings:get")).integrations.github.hasToken, true);
 });
 
-test("main process contains no macOS Electron bridge", () => {
-  const main = readMain();
-
-  assert.doesNotMatch(main, /macos-electron-menubar|createMacMenuBar|menubar:update-temperature|menubar:hide|appPreferences/);
-  assert.match(main, /const policy = startupPolicy\(\);/);
-});
-
-test("registers the Windows settings IPC boundary once", () => {
-  const main = readMain();
-  const registration = main.indexOf("registerSettingsIpc({");
-
-  assert.notEqual(registration, -1);
-  assert.equal((main.match(/registerSettingsIpc\(\{/g) || []).length, 1);
-  assert.match(main, /ownsMainWindowSender/);
-  assert.match(main, /serviceSettingsLifecycle/);
-});
-
-test("notification summaries stay local and DeepSeek is balance-only", () => {
-  const main = readMain();
-  const summaryServiceStart = main.indexOf("notificationSummaryService = createNotificationSummaryService({");
-  const summaryServiceEnd = main.indexOf('ipcMain.handle("notification:get-digest"', summaryServiceStart);
-  const summaryServiceBlock = main.slice(summaryServiceStart, summaryServiceEnd);
-
-  assert.notEqual(summaryServiceStart, -1);
-  assert.notEqual(summaryServiceEnd, -1);
-  assert.match(summaryServiceBlock, /store: notificationManager/);
-  assert.match(summaryServiceBlock, /onUpdated: broadcastNotificationDigest/);
-  assert.doesNotMatch(main, /deepseekChatClient|deepseekTokenUsage|chat\/completions/);
-  assert.doesNotMatch(main, /notifications:(?:get|refresh)-smart-brief|deepseek:test-chat/);
-  assert.doesNotMatch(summaryServiceBlock, /callChat|persistDigest|deepseekApiKey|deepseekBaseUrl/);
-});
-
-test("sensitive business IPC handlers require the live main-window sender", () => {
-  const main = readMain();
+test("sensitive IPC rejects unrelated and destroyed senders", async () => {
+  const { invoke, main, floating } = await boot();
   const guardedChannels = [
-    "settings:save",
+    "settings:save", "weather:get-settings", "weather:save-settings",
+    "deepseek:get-settings", "deepseek:save-settings", "mail:get-outline",
+    "health-sync:publish-desktop-status",
     "appearance:save-settings",
     "weather:set-location",
     "github:get-contributions",
@@ -95,24 +57,70 @@ test("sensitive business IPC handlers require the live main-window sender", () =
     "notifications:push-test"
   ];
 
+  main.sender.destroyed = true;
   for (const channel of guardedChannels) {
-    assert.match(
-      main,
-      new RegExp(
-        `ipcMain\\.handle\\("${escapeRegExp(channel)}",\\s*async\\s*\\(event(?:, [^)]*)?\\) => \\{\\s*requireMainWindowSender\\(event\\);`
-      ),
-      `${channel} must reject non-main senders`
-    );
+    for (const event of [main, floating, { sender: {} }]) {
+      await assert.rejects(async () => invoke(channel, event), /Unauthorized settings sender/, channel);
+    }
   }
 });
 
-test("notification batch-read bridge accepts only the narrow array contract", () => {
-  const main = readMain();
-  const preload = fs.readFileSync(path.join(__dirname, "..", "preload", "preload.js"), "utf8");
+test("batch reads accept unique nonempty IDs only", async () => {
+  const { invoke, main } = await boot();
+  const mark = ids => invoke("notifications:mark-read-many", main, ids);
+  for (const bad of [null, "a", [], ["a", " a "], [" "]]) {
+    await assert.rejects(mark(bad), /ids are required/);
+  }
+  assert.deepEqual(await mark([" a ", "b"]), ["a", "b"]);
+});
 
-  assert.match(main, /ipcMain\.handle\("notifications:mark-read-many", async \(event, ids\) => \{\s*requireMainWindowSender\(event\);/);
-  assert.match(main, /Array\.isArray\(ids\)/);
-  assert.match(preload, /markNotificationsRead: \(ids\) => ipcRenderer\.invoke\("notifications:mark-read-many", ids\)/);
+test("floating actions run only for the live floating window", async () => {
+  const { invoke, main, floating, calls } = await boot();
+  for (const [channel, action] of Object.entries({
+    "floating:set-pinned": "setFloatingPinned", "floating:pin-interactive": "setFloatingPinInteractive",
+    "floating:restore-capsule": "restoreFloatingCapsule", "tooltip:show": "showTooltipWindow",
+    "tooltip:hide": "hideTooltipWindow"
+  })) {
+    floating.sender.destroyed = true;
+    const before = calls.length;
+    for (const event of [main, floating, { sender: {} }]) {
+      await assert.rejects(async () => invoke(channel, event, true), /Unauthorized floating sender/);
+    }
+    assert.equal(calls.length, before);
+    floating.sender.destroyed = false;
+    await invoke(channel, floating, true);
+    assert.deepEqual(calls.slice(before), [action]);
+  }
+});
+
+test("only the main window receives pairing data and opens approved GitHub destinations", async () => {
+  const { invoke, main, floating, opened } = await boot();
+  const health = event => invoke("health-sync:get-status", event);
+  assert.equal(health(main).token, "pairing");
+  assert.equal(health(floating).connectionUrls.length, 0);
+  assert.equal(health(floating).token, undefined);
+  const open = url => invoke("github:open-profile", main, url);
+  assert.throws(() => invoke("github:open-profile", floating, "https://github.com/user"), /Unauthorized/);
+  for (const url of ["http://github.com/user", "https://github.com.example.org/user", "https://a@github.com/user",
+    "https://github.com/u/r/commit/abcdef", "https://github.com/u/r/commit/" + "a".repeat(65),
+    "https://github.com/u/r/commit/ggggggg", "https://github.com/u/r/issues/1", "https://github.com/u?q=1",
+    "https://github.com/u#fragment", "invalid"]) open(url);
+  const valid = ["https://github.com/u", "https://github.com/u/r", "https://github.com/u/r/commit/abcdef0"];
+  valid.forEach(open);
+  assert.deepEqual(opened, valid);
+});
+
+test("saving public settings preserves token presence without exposing private values", async () => {
+  const { invoke, main, settings, persisted, commands } = await boot();
+  settings.integrations.github.token = "private-token";
+  const result = await invoke("settings:save", main, settings);
+  assert.equal(result.integrations.github.hasToken, true);
+  assert.equal(persisted[0].githubToken, "private-token");
+  const mail = await invoke("mail:save-settings", main, { address: "fixture@qq.com", authCode: "private-code" });
+  assert.equal(persisted[1].qqMailAuthCode, "private-code");
+  assert.deepEqual(commands.map(command => command[4]), ["WINPLATE_GITHUB_USERNAME"]);
+  assert.doesNotMatch(JSON.stringify(commands), /private-token|private-code|GITHUB_TOKEN|QQ_MAIL_AUTH_CODE/);
+  assert.doesNotMatch(JSON.stringify([mail, result]), /private-token|private-code|override|changed|notificationDigest/);
 });
 
 test("sandboxed preload does not load workspace packages", () => {
@@ -121,29 +129,17 @@ test("sandboxed preload does not load workspace packages", () => {
   assert.doesNotMatch(preload, /require\(["']@winplate\//);
 });
 
-test("floating shell IPC handlers require the live floating-window sender", () => {
-  const main = readMain();
-
-  assert.match(
-    main,
-    /ipcMain\.handle\("floating:set-pinned",\s*\(event,\s*value\)\s*=>\s*\{\s*requireFloatingWindowSender\(event\);[\s\S]*?setFloatingPinned\(value\);[\s\S]*?\}\);/
-  );
-  assert.match(
-    main,
-    /ipcMain\.on\("floating:pin-interactive",\s*\(event,\s*value\)\s*=>\s*\{\s*requireFloatingWindowSender\(event\);[\s\S]*?setFloatingPinInteractive\(value\);[\s\S]*?\}\);/
-  );
-  assert.match(
-    main,
-    /ipcMain\.handle\("floating:restore-capsule",\s*\(event\)\s*=>\s*\{\s*requireFloatingWindowSender\(event\);[\s\S]*?restoreFloatingCapsule\(\);[\s\S]*?\}\);/
-  );
-  assert.match(
-    main,
-    /ipcMain\.on\("tooltip:show",\s*\(event,\s*payload\)\s*=>\s*\{\s*requireFloatingWindowSender\(event\);[\s\S]*?showTooltipWindow\(payload\);[\s\S]*?\}\);/
-  );
-  assert.match(
-    main,
-    /ipcMain\.on\("tooltip:hide",\s*\(event\)\s*=>\s*\{\s*requireFloatingWindowSender\(event\);[\s\S]*?hideTooltipWindow\(\);[\s\S]*?\}\);/
-  );
+test("migration callbacks use the application data directory and OS encryption adapter", async () => {
+  const { migration, safeStorage, storageCalls } = await boot();
+  await migration.hasPersistedSettings();
+  await migration.readStoredSettings();
+  await migration.writeStoredSettings({ sample: true });
+  await migration.readLegacyEnvironment();
+  assert.deepEqual(storageCalls.slice(0, 3), [
+    ["exists", "userData"], ["read", "userData", safeStorage], ["write", "userData", { sample: true }, safeStorage]
+  ]);
+  assert.equal(storageCalls[3][0], "legacy");
+  assert.equal(typeof storageCalls[3][1], "function");
 });
 
 test("GitHub and QQ secrets no longer persist through user environment writes", () => {
@@ -151,41 +147,4 @@ test("GitHub and QQ secrets no longer persist through user environment writes", 
 
   assert.doesNotMatch(main, /writeUserEnvironment\("GITHUB_TOKEN"/);
   assert.doesNotMatch(main, /writeUserEnvironment\("QQ_MAIL_AUTH_CODE"/);
-});
-
-test("settings save derives GitHub token state without an AI summary toggle", () => {
-  const main = readMain();
-  const publicSettingsStart = main.indexOf("async function publicSettingsPayload");
-  const publicSettingsEnd = main.indexOf("const gotLock", publicSettingsStart);
-  const publicSettings = main.slice(publicSettingsStart, publicSettingsEnd);
-  const settingsSaveStart = main.indexOf('ipcMain.handle("settings:save"');
-  const settingsSaveEnd = main.indexOf('ipcMain.handle("appearance:get-settings"', settingsSaveStart);
-  const settingsSaveHandler = main.slice(settingsSaveStart, settingsSaveEnd);
-
-  assert.match(publicSettings, /const servicePublicSettings = serviceSettingsLifecycle\.publicSettings\(\);/);
-  assert.match(publicSettings, /hasToken: Boolean\(servicePublicSettings\.hasGitHubToken\)/);
-  assert.doesNotMatch(settingsSaveHandler, /notificationDigest|refreshNow/);
-});
-
-test("GitHub external navigation stays main-window-owned and GitHub-only", () => {
-  const main = readMain();
-
-  assert.match(main, /ipcMain\.handle\("mail:get-outline", \(event\) => \{\s*requireMainWindowSender\(event\);/);
-  assert.match(main, /const includePairingToken = ownsMainWindowSender\(event\.sender\);/);
-  assert.match(main, /ipcMain\.on\("github:open-profile", \(event, url\) => \{\s*requireMainWindowSender\(event\);/);
-  assert.match(main, /target\.protocol === "https:"/);
-  assert.match(main, /target\.hostname === "github\.com"/);
-  assert.match(main, /const isCommit = segments\.length === 4/);
-  assert.match(main, /\^\[a-f0-9\]\{7,64\}\$\/i\.test\(segments\[3\]\)/);
-  assert.match(main, /\(isProfile \|\| isRepository \|\| isCommit\)/);
-});
-
-test("selects the Windows startup policy once and creates Windows-only surfaces", () => {
-  const main = readMain();
-
-  assert.equal((main.match(/startupPolicy\(\)/g) || []).length, 1);
-  assert.match(main, /if \(policy\.createFloatingWindow\)/);
-  assert.match(main, /if \(policy\.createWindowsTray\)/);
-  assert.match(main, /app\.on\("activate", activationCoordinator\.onActivate\)/);
-  assert.doesNotMatch(main, /darwin|macOS|macos|MenuBar/);
 });
