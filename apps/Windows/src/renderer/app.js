@@ -4103,9 +4103,10 @@ function mailContent() {
 }
 
 function notificationContent() {
-  const summary = normalizedNotifications();
   const items = visibleNotificationConversations();
-  const unreadCount = notificationConversations().filter((item) => item.unread).length;
+  const unread = notificationConversations().filter((item) => item.unread);
+  const unreadCount = unread.length;
+  const alerts = unread.filter((item) => notificationDisplaySeverity(item) !== "info").length;
   const filteredItems = window.WinPlateNotificationDigest.filterNotificationItems(items, {
     ...notificationFilters,
     pinnedId: notificationSelection.id
@@ -4125,11 +4126,7 @@ function notificationContent() {
     selectedId: notificationSelection.id,
     sourceLabel: notificationSourceLabel,
     sourceIcon: renderNotificationSourceIcon,
-    levelLabel: (levelOrItem) => (
-      typeof levelOrItem === "object" && levelOrItem
-        ? notificationSeverityLabel(levelOrItem)
-        : notificationSeverityLabel({ level: levelOrItem })
-    ),
+    levelLabel: notificationLevelLabel,
     severityClass: notificationSeverityClass,
     absoluteTime: notificationClockLabel,
     relativeTime: relativeUpdatedAt,
@@ -4139,7 +4136,9 @@ function notificationContent() {
     <section class="notifications-page" data-module-id="notifications" ${moduleHealthAttributes("notifications")}>
       ${modulePageHeader({
         title: "通知中心",
-        description: "统一收纳邮件、天气预警和本地任务提示，帮助你快速理解变化并采取行动。",
+        description: unreadCount
+          ? `有 ${unreadCount} 条未读通知${alerts ? `，其中 ${alerts} 条需要关注` : ""}。`
+          : "已全部读完。",
         className: "notifications-page-heading",
         actions: `<div class="notification-actions">
           <strong class="notification-unread-count"><i aria-hidden="true"></i>${unreadCount} 未读</strong>
@@ -4201,10 +4200,10 @@ function notificationInlineDetail(conversation = notificationConversationForId(n
   </dl>`;
   return `<section class="notification-inline-summary" aria-label="通知摘要">
     <div class="notification-inline-summary-grid">
-      ${detailMetadata}
       <div class="notification-inline-summary-content">
         <div class="notification-inline-summary-body">${body}</div>
         ${updates}
+        <details class="notification-properties"><summary>通知信息</summary>${detailMetadata}</details>
         ${notificationActionFeedback ? `<p class="notification-detail-feedback" role="status">${escapeHtml(notificationActionFeedback)}</p>` : ""}
         ${actions.length ? `<footer class="notification-inline-summary-actions">${actions.map(notificationActionButton).join("")}</footer>` : ""}
       </div>
@@ -5997,8 +5996,10 @@ async function handleNotificationPageClick(event) {
     notificationActionInFlight = true;
     readButton.disabled = true;
     try {
-      notificationSummary = await window.winplate.markNotificationRead(readButton.dataset.notificationRead);
-      await hydrateNotificationDigest();
+      const id = readButton.dataset.notificationRead;
+      const conversation = notificationConversationForId(id);
+      if (conversation) await markConversationRead(conversation, { feedback: "" });
+      else await markNotificationRead(id, { feedback: "" });
     } catch (error) {
       console.error("Failed to mark notification read:", error);
     } finally {

@@ -273,21 +273,26 @@
     }
     return `<div class="notification-timeline">${groups.map((group) => `
       <section class="notification-date-group" aria-label="${escapeHtml(group.label)}">
-        <h2 class="notification-date-label">${escapeHtml(group.label)}</h2>
+        <h2 class="notification-date-label">${escapeHtml(group.label)}<small>${group.items.length} 条</small></h2>
         ${group.items.map((item) => {
           const selected = String(item.id) === String(selectedId);
           const emphasis = severityClass?.(item) || item.level || "info";
-          return `<article class="notification-timeline-entry level-${escapeHtml(emphasis)}${notificationColorClass(item)} ${item.unread ? "unread" : ""} ${selected ? "selected" : ""}">
+          const showLevel = emphasis !== "info" || notificationColorClass(item);
+          return `<article class="notification-timeline-entry level-${escapeHtml(emphasis)}${notificationColorClass(item)} ${item.unread ? "unread" : ""} ${selected ? "selected" : ""}${Number(item.updateCount) > 1 ? " stacked" : ""}">
             <button class="notification-timeline-row" type="button" data-notification-select="${escapeHtml(item.id)}" aria-expanded="${selected}">
-              <i class="notification-timeline-dot" aria-hidden="true"></i>
-              <span class="notification-source-icon source-${escapeHtml(item.source || "system")}" aria-hidden="true">${sourceIcon?.(item.source) || ""}</span>
-              <span class="notification-timeline-main">
-                <span class="notification-timeline-title"><strong>${escapeHtml(item.title || "通知")}</strong>${Number(item.updateCount) > 1 ? `<em class="notification-update-count">${Math.max(2, Number(item.updateCount))} 条更新</em>` : ""}${item.unread ? '<em class="unread-badge">未读</em>' : ""}</span>
-                <p><span class="notification-source">${escapeHtml(sourceLabel?.(item.source) || item.source || "WinPlate")}</span>${escapeHtml(item.body || item.message || "暂无详细内容。")}</p>
+              <span class="notification-source-icon source-${escapeHtml(item.source || "system")}">
+                ${sourceIcon?.(item.source) || ""}
+                ${item.unread ? '<span class="unread-badge" role="img" aria-label="未读"></span>' : ""}
               </span>
-              <span class="notification-timeline-meta"><time class="notification-time-absolute">${escapeHtml(absoluteTime?.(item.createdAt) || "")}</time><time class="notification-time-relative">${escapeHtml(relativeTime?.(item.createdAt) || "")}</time><span>${escapeHtml(levelLabel?.(item.level, item) || item.level || "信息")}</span></span>
+              <span class="notification-timeline-main">
+                <span class="notification-timeline-title"><strong>${escapeHtml(item.title || "通知")}</strong>${Number(item.updateCount) > 1 ? `<em class="notification-update-count">${Math.max(2, Number(item.updateCount))} 条更新</em>` : ""}</span>
+                <time title="${escapeHtml(relativeTime?.(item.createdAt) || "")}">${escapeHtml(absoluteTime?.(item.createdAt) || relativeTime?.(item.createdAt) || "")}</time>
+                <span class="notification-excerpt"><strong>${escapeHtml(sourceLabel?.(item.source) || item.source || "WinPlate")}</strong>${escapeHtml(item.body || item.message || "暂无详细内容。")}</span>
+                ${showLevel ? `<span class="notification-timeline-meta"><span>${escapeHtml(levelLabel?.(item.level, item) || item.level || "信息")}</span></span>` : ""}
+              </span>
             </button>
-            ${selected ? inlineDetail(item) : ""}
+            ${item.unread && !isAcknowledgementRequired(item) ? `<button class="notification-quick-read" type="button" data-notification-read="${escapeHtml(item.id)}" title="标记已读" aria-label="标记已读：${escapeHtml(item.title || "通知")}">✓</button>` : ""}
+            ${selected ? `<div class="notification-expansion"><div>${inlineDetail(item)}</div></div>` : ""}
           </article>`;
         }).join("")}
       </section>`).join("")}</div>`;

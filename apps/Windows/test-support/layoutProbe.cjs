@@ -21,7 +21,12 @@ function measure() {
   check(title.clientWidth > 0 && title.scrollWidth > title.clientWidth && getComputedStyle(title).textOverflow === "ellipsis",
     "long titles should truncate");
   let edge = title.getBoundingClientRect().right;
-  for (const badge of row.querySelectorAll("span")) {
+  const badges = row.querySelectorAll(".notification-update-count");
+  const dot = row.closest("button").querySelector(".unread-badge");
+  check(badges.length === 1 && dot?.clientWidth > 0, "missing notification badges");
+  const inbox = row.closest(".notification-timeline");
+  check(inbox.scrollWidth <= inbox.clientWidth + 1, "notification list overflow");
+  for (const badge of badges) {
     const rect = badge.getBoundingClientRect();
     check(rect.left >= edge && rect.right <= row.getBoundingClientRect().right + 1 && rect.width > 0,
       "status badge is obscured");

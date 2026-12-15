@@ -22,9 +22,10 @@ test("weather controls fit and long notifications preserve badges and expanded t
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
     <style>${css}</style><body class="main-body platform-win32"><div id="app">${root.innerHTML}</div>
     <section style="width:320px">
-      <div class="notification-timeline-title">
-        <strong>${sample}</strong><span class="unread-badge">未读</span><span class="notification-update-count">99+</span>
-      </div>
+      ${window.WinPlateNotificationDigest.renderNotificationTimeline([{
+        id: "sample", source: "mail", title: sample, body: sample, unread: true,
+        updateCount: 99, createdAt: Date.now()
+      }], { absoluteTime: () => "12:30" })}
       <div class="notification-inline-summary-body">
         <div class="notification-detail-body"><p>${sample}</p></div>
         <div class="notification-conversation-updates"><p>${sample}</p></div>
