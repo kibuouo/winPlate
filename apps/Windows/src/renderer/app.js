@@ -463,6 +463,7 @@ let notificationRawExpanded = false;
 let notificationDrawerState = { open: false, mode: "list", returnFocus: null };
 let notificationDetail = { open: false, loading: false, id: null, data: null, error: "" };
 let notificationActionFeedback = "";
+const openedInUnreadView = new Set();
 let notificationFilters = { source: "all", state: "all" };
 let notificationSelection = { id: null, loading: false, data: null, error: "" };
 let notificationAcknowledgement = { id: null, returnFocus: null };
@@ -4103,12 +4104,17 @@ function mailContent() {
 }
 
 function notificationContent() {
-  const items = visibleNotificationConversations();
-  const unread = notificationConversations().filter((item) => item.unread);
+  // Keep the stored unread flags intact until the background write succeeds.
+  const pendingId = notificationSelection.readPending ? notificationSelection.id : null;
+  const items = visibleNotificationConversations().map((item) =>
+    item.unread && notificationMatchesId(item, pendingId) ? { ...item, unread: false } : item
+  );
+  const unread = items.filter((item) => item.unread);
   const unreadCount = unread.length;
   const alerts = unread.filter((item) => notificationDisplaySeverity(item) !== "info").length;
   const filteredItems = window.WinPlateNotificationDigest.filterNotificationItems(items, {
     ...notificationFilters,
+    openedInUnreadView,
     pinnedId: notificationSelection.id
   });
   const sourceCounts = window.WinPlateNotificationDigest.notificationSourceCounts(items);
@@ -4123,7 +4129,7 @@ function notificationContent() {
   const testNotificationIcon = window.WinPlateSmartNotificationIcons.renderSmartNotificationIcon("bell");
   const notificationStateLabels = { all: "全部", unread: "未读", read: "已读" };
   const timeline = window.WinPlateNotificationDigest.renderNotificationTimeline(filteredItems, {
-    selectedId: notificationSelection.id,
+    selectedId: notificationSelection.loading ? null : notificationSelection.id,
     sourceLabel: notificationSourceLabel,
     sourceIcon: renderNotificationSourceIcon,
     levelLabel: notificationLevelLabel,
@@ -4170,7 +4176,9 @@ function notificationDetailBodyText(conversation, payload = {}) {
 }
 
 function notificationInlineDetail(conversation = notificationConversationForId(notificationSelection.id) || selectedNotificationFallback()) {
-  const payload = notificationSelection.data || {};
+  const payload = notificationSelection.readPending
+    ? markDetailRead(notificationSelection.data, [notificationSelection.id]) || {}
+    : notificationSelection.data || {};
   const notification = payload.notification || {};
   const previewText = notificationDetailBodyText(conversation, payload);
   const body = notificationSelection.loading
@@ -5687,7 +5695,13 @@ function scheduleOpenedNotificationRead(conversation, options = null) {
     const stillOpen = String(notificationSelection.id) === openedId
       || String(notificationDetail.id) === openedId;
     if (!stillOpen) return;
-    markConversationRead(conversation, options).catch((error) => {
+    if (notificationFilters.state === "unread" && String(notificationSelection.id) === openedId) {
+      openedInUnreadView.add(openedId);
+    }
+    markConversationRead(conversation, options).then(() => {
+      if (notificationSelection.id === openedId) notificationSelection.readPending = false;
+    }).catch((error) => {
+      if (notificationSelection.id === openedId) notificationSelection.readPending = false;
       console.warn("Failed to mark opened notification read:", error);
       if (String(notificationSelection.id) === openedId || String(notificationDetail.id) === openedId) {
         notificationActionFeedback = "已查看，但标记已读失败";
@@ -5747,13 +5761,13 @@ async function selectNotification(id) {
     error: ""
   };
   notificationActionFeedback = "";
-  updateMainStatusDom();
   try {
     const payload = await window.winplate.getNotificationDetail(safeId);
     if (String(notificationSelection.id) !== safeId) return;
-    notificationSelection = { id: safeId, loading: false, data: payload, error: "" };
+    const readPending = Boolean(conversation?.unread || payload?.notification?.unread);
+    notificationSelection = { id: safeId, loading: false, data: payload, error: "", readPending };
     updateMainStatusDom();
-    if (conversation?.unread || payload?.notification?.unread) {
+    if (readPending) {
       scheduleOpenedNotificationRead(conversation || payload?.notification, { feedback: "" });
     }
   } catch (error) {
@@ -5863,7 +5877,7 @@ async function markConversationRead(conversation, options = null) {
     return;
   }
   if (unreadIds.length <= 1 || typeof window.winplate?.markNotificationsRead !== "function") {
-    return markNotificationRead(conversation?.id || unreadIds[0], options);
+    return markNotificationRead(unreadIds[0], options);
   }
   notificationSummary = await window.winplate.markNotificationsRead(unreadIds);
   notificationDetail = { ...notificationDetail, data: markDetailRead(notificationDetail.data, unreadIds) };
@@ -5914,6 +5928,7 @@ function bindNotificationControls() {
   }
   document.querySelectorAll("[data-notification-state-choice]").forEach((button) => {
     button.onclick = () => {
+      openedInUnreadView.clear();
       notificationFilters = { ...notificationFilters, state: button.dataset.notificationStateChoice };
       updateMainStatusDom();
     };
@@ -5943,6 +5958,7 @@ function bindNotificationControls() {
       clearButton.disabled = true;
       try {
         notificationSummary = await window.winplate.clearReadNotifications();
+        openedInUnreadView.clear();
         if (!notificationSummary.items.some((item) => String(item.id) === String(notificationSelection.id))) {
           notificationSelection = { id: null, loading: false, data: null, error: "" };
         }
@@ -6048,6 +6064,7 @@ async function handleNotificationPageClick(event) {
 
   const sourceChip = target.closest("[data-notification-source]");
   if (sourceChip) {
+    openedInUnreadView.clear();
     notificationFilters = { ...notificationFilters, source: sourceChip.dataset.notificationSource || "all" };
     updateMainStatusDom();
     return;

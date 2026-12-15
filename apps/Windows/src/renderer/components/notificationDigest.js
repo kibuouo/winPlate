@@ -230,6 +230,7 @@
     return (Array.isArray(items) ? items : []).filter((item) => {
       if (source !== "all" && String(item.source) !== source) return false;
       if (notificationMatchesId(item, pinnedId)) return true;
+      if (state === "unread" && filters.openedInUnreadView?.has(String(item.id))) return true;
       return state === "all" || (state === "unread" ? Boolean(item.unread) : !item.unread);
     });
   }
@@ -278,7 +279,7 @@
           const selected = String(item.id) === String(selectedId);
           const emphasis = severityClass?.(item) || item.level || "info";
           const showLevel = emphasis !== "info" || notificationColorClass(item);
-          return `<article class="notification-timeline-entry level-${escapeHtml(emphasis)}${notificationColorClass(item)} ${item.unread ? "unread" : ""} ${selected ? "selected" : ""}${Number(item.updateCount) > 1 ? " stacked" : ""}">
+          return `<article class="notification-timeline-entry level-${escapeHtml(emphasis)}${notificationColorClass(item)} ${item.unread ? "unread" : "read"} ${selected ? "selected" : ""}${Number(item.updateCount) > 1 ? " stacked" : ""}">
             <button class="notification-timeline-row" type="button" data-notification-select="${escapeHtml(item.id)}" aria-expanded="${selected}">
               <span class="notification-source-icon source-${escapeHtml(item.source || "system")}">
                 ${sourceIcon?.(item.source) || ""}

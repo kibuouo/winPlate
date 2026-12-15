@@ -64,11 +64,31 @@ for (const open of ["selectNotification", "openNotificationDetail"]) {
     paint();
     assert.deepEqual(reads, []);
     await select();
+    const expansion = root.querySelector(".notification-expansion");
+    if (open === "selectNotification") {
+      assert.ok(expansion);
+      assert.ok(root.querySelector(".notification-timeline-entry.read.selected"));
+      assert.equal(root.querySelector(".notification-quick-read"), null);
+      assert.equal(root.querySelector(".notification-timeline-entry .unread-badge"), null);
+    }
     paint();
     assert.deepEqual(reads, []);
     paint();
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(reads, ["a"]);
-    if (open === "selectNotification") assert.match(root.textContent, /Pinned item/);
+    if (open === "selectNotification") {
+      assert.ok(root.querySelector(".notification-timeline-entry.read.selected"));
+      assert.equal(root.querySelector(".notification-expansion"), expansion);
+      await select();
+      window.winplate.getNotifications = async () => ({ items: [{ ...item, unread: false }], unreadCount: 0 });
+      await run("hydrateNotifications()");
+      run("renderMain()");
+      assert.match(root.querySelector(".notification-timeline-entry.read").textContent, /Pinned item/);
+      assert.equal(root.querySelector(".notification-timeline-entry .unread-badge"), null);
+      root.querySelector('[data-notification-state-choice="unread"]').click();
+      assert.equal(root.querySelector(".notification-timeline-entry"), null);
+      root.querySelector('[data-notification-state-choice="read"]').click();
+      assert.match(root.textContent, /Pinned item/);
+    }
   });
 }

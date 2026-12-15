@@ -45,6 +45,22 @@ class NotificationManagerTest(unittest.TestCase):
         connection.row_factory = sqlite3.Row
         return connection
 
+    def test_reading_does_not_evict_or_move_rows_in_a_full_window(self):
+        for i in range(55):
+            self.manager.publish(notification_id=f"codex:{i}", source="codex",
+                                 title=f"update {i}", created_at=self.now + i // 2)
+        before = [item["id"] for item in self.manager.summary()["items"]]
+        self.assertEqual(len(before), 50)
+        self.now += 1000
+        self.manager.mark_read(before[0])
+        self.manager.mark_many_read(before[1:3], allowed_sources={"codex"})
+        for _ in range(2):
+            summary = self.manager.summary()
+            self.assertEqual([item["id"] for item in summary["items"]], before)
+            self.assertFalse(any(item["unread"] for item in summary["items"][:3]))
+            self.assertEqual(summary["unreadCount"], 52)
+            self.assertEqual(summary["latest"]["id"], before[3])
+
     def test_all_sources_publish_and_read_through_one_manager(self):
         for index, source in enumerate(("mail", "qweather", "codex", "chatgpt", "github", "system")):
             self.manager.publish(

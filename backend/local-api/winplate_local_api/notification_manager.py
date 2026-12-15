@@ -132,7 +132,7 @@ class NotificationManager:
                 """
                 SELECT id, source, level, title, message, unread, created_at, updated_at, external_url, metadata
                 FROM notifications
-                ORDER BY unread DESC, created_at DESC, updated_at DESC
+                ORDER BY created_at DESC, id DESC
                 LIMIT ?
                 """,
                 (safe_limit,),

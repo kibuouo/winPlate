@@ -204,7 +204,13 @@ html[data-theme="light"] .notification-detail-state.error { color: #b91c1c; bord
     to { grid-template-rows: 1fr; opacity: 1; }
   }
 }
-.notification-timeline-entry:not(.unread) .notification-timeline-title strong { font-weight: 500; }
+.notification-timeline-entry.read .notification-timeline-title strong {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+.notification-timeline-entry.read :is(.notification-excerpt, .notification-excerpt strong, .notification-timeline-main time) { color: var(--text-muted); }
+.notification-timeline-entry.read .notification-update-count { color: var(--text-muted); background: var(--surface-muted); }
+.notification-timeline-entry.read .notification-source-icon { filter: grayscale(1); color: var(--text-muted); }
 .notification-quick-read {
   position: absolute; top: 9px; right: 12px; width: 48px; height: 23px; border: 1px solid var(--border);
   border-radius: 8px; color: var(--accent); background: var(--surface); cursor: pointer; opacity: 0; pointer-events: none;
@@ -214,11 +220,6 @@ html[data-theme="light"] .notification-detail-state.error { color: #b91c1c; bord
 .notification-timeline-entry:has(.notification-quick-read):is(:hover, :focus-within) .notification-timeline-main time { visibility: hidden; }
 .notification-timeline-entry:focus-within .notification-quick-read { opacity: 1; pointer-events: auto; }
 .notification-timeline-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
-.notification-timeline-entry.level-warning .notification-timeline-row { background: linear-gradient(90deg, color-mix(in srgb, #f59e0b 6%, transparent), transparent 46%); box-shadow: inset 2px 0 0 #f59e0b; }
-.notification-timeline-entry.level-danger .notification-timeline-row, .notification-timeline-entry.level-critical .notification-timeline-row { background: linear-gradient(90deg, color-mix(in srgb, #ef4444 7%, transparent), transparent 46%); box-shadow: inset 2px 0 0 #ef4444; }
-.notification-timeline-entry.alert-color-blue .notification-timeline-row { background: linear-gradient(90deg, color-mix(in srgb, #3b82f6 7%, transparent), transparent 46%); box-shadow: inset 2px 0 0 #3b82f6; }
-.notification-timeline-entry.alert-color-yellow .notification-timeline-row { background: linear-gradient(90deg, color-mix(in srgb, #f59e0b 6%, transparent), transparent 46%); box-shadow: inset 2px 0 0 #f59e0b; }
-.notification-timeline-entry.alert-color-green .notification-timeline-row { background: transparent; box-shadow: none; }
 .notification-source-icon .smart-notification-icon, .notification-source-icon .codex-icon, .notification-source-icon .notification-weather-icon { width: 19px; height: 19px; }
 .notification-timeline-row .source-mail { color: #5895ed; }
 .notification-timeline-row .source-qweather { color: #df9829; }
