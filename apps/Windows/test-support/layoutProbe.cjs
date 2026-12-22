@@ -1,7 +1,6 @@
 const { app, BrowserWindow } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
-const { pathToFileURL } = require("node:url");
 const { getMainWindowOptions } = require("../src/main/windowPolicy");
 
 const file = process.argv[2];
@@ -57,7 +56,11 @@ app.whenReady().then(async () => {
   for (const size of [width, minWidth]) {
     const win = new BrowserWindow({ show: false, useContentSize: true, width: size, height,
       webPreferences });
-    await win.loadURL(pathToFileURL(file).href);
+    // The fixture is self-contained (CSS is inlined). Load its bytes directly;
+    // Electron 45 rejects the external temporary file navigation even though
+    // the real application entry point above loads successfully.
+    const fixture = fs.readFileSync(file).toString("base64");
+    await win.loadURL(`data:text/html;charset=utf-8;base64,${fixture}`);
     const error = await win.webContents.executeJavaScript(
       `(() => { try { (${measure.toString()})(); } catch (err) { return err.message; } })()`
     );
