@@ -80,7 +80,7 @@ apps/macOS/* ─┼─> packages/core + shared-types + icons
 
 ## Setup
 
-From the repository root, with Node.js 22+ and Python 3.12 on `PATH`:
+From the repository root, with Node.js 22.22.2+ (22.x recommended; see the root `engines` for other supported versions) and Python 3.12 on `PATH`:
 
 ```sh
 npm install
