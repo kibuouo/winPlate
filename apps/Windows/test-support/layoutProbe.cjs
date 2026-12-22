@@ -1,9 +1,13 @@
 const { app, BrowserWindow } = require("electron");
 const path = require("node:path");
+const fs = require("node:fs");
+const { pathToFileURL } = require("node:url");
 const { getMainWindowOptions } = require("../src/main/windowPolicy");
 
 const file = process.argv[2];
-app.setPath("userData", path.dirname(file));
+const profile = path.join(path.dirname(file), "profile");
+fs.mkdirSync(profile, { recursive: true });
+app.setPath("userData", profile);
 app.disableHardwareAcceleration();
 
 function measure() {
@@ -40,10 +44,20 @@ function measure() {
 
 app.whenReady().then(async () => {
   const { width, height, minWidth } = getMainWindowOptions({});
+  const webPreferences = { sandbox: true, contextIsolation: true, nodeIntegration: false,
+    preload: path.join(__dirname, "../src/preload/preload.js") };
+  // Exercise the production renderer and preload in the same Electron version.
+  const appWindow = new BrowserWindow({ show: false, width, height, webPreferences });
+  await appWindow.loadFile(path.join(__dirname, "../src/renderer/index.html"), { query: { view: "main" } });
+  const loaded = await appWindow.webContents.executeJavaScript(
+    `document.title === "WinPlate" && !!document.querySelector("#app") && typeof window.winplate?.getSettings === "function"`
+  );
+  if (!loaded) throw Error("Production renderer or sandboxed preload failed to load");
+  appWindow.destroy();
   for (const size of [width, minWidth]) {
     const win = new BrowserWindow({ show: false, useContentSize: true, width: size, height,
-      webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } });
-    await win.loadFile(file);
+      webPreferences });
+    await win.loadURL(pathToFileURL(file).href);
     const error = await win.webContents.executeJavaScript(
       `(() => { try { (${measure.toString()})(); } catch (err) { return err.message; } })()`
     );
