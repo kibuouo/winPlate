@@ -8,6 +8,9 @@ const profile = path.join(path.dirname(file), "profile");
 fs.mkdirSync(profile, { recursive: true });
 app.setPath("userData", profile);
 app.disableHardwareAcceleration();
+// The probe deliberately destroys each window before creating the next one.
+// Keep Electron alive until the explicit app.exit() below.
+app.on("window-all-closed", () => {});
 
 function measure() {
   const check = (condition, message) => { if (!condition) throw Error(message); };
@@ -56,11 +59,7 @@ app.whenReady().then(async () => {
   for (const size of [width, minWidth]) {
     const win = new BrowserWindow({ show: false, useContentSize: true, width: size, height,
       webPreferences });
-    // The fixture is self-contained (CSS is inlined). Load its bytes directly;
-    // Electron 45 rejects the external temporary file navigation even though
-    // the real application entry point above loads successfully.
-    const fixture = fs.readFileSync(file).toString("base64");
-    await win.loadURL(`data:text/html;charset=utf-8;base64,${fixture}`);
+    await win.loadFile(file);
     const error = await win.webContents.executeJavaScript(
       `(() => { try { (${measure.toString()})(); } catch (err) { return err.message; } })()`
     );
